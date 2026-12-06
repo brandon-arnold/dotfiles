@@ -46,14 +46,14 @@ include ~/.config/sway/outputs
 #               resume 'swaymsg "output * dpms on"' \
 #          before-sleep 'swaylock -f -c 000000'
          
-# Idle screen power-off, laptop panel only. Through the Anker dock + Level1Techs
-# KVM, a dpms off/on cycle tears down and restarts both Dell streams and the KVM
-# masks hotplug, so a Dell often fails to re-sync and stays black while Sway
-# reports it on. The Dells are therefore left alone here; use `kvm-return
-# monitors` if one goes dark anyway.
+# Idle screen power-off, all outputs (Brandon's call, 2026-11-27: panel-only
+# was tried and rejected). Through the Anker dock + Level1Techs KVM a power
+# off/on cycle restarts both Dell streams and the KVM masks hotplug, so a Dell
+# can fail to re-sync and stay black while Sway reports it on; use
+# `kvm-return monitors` if that happens.
 exec swayidle -w \
-         timeout 600 'swaymsg "output eDP-1 dpms off"' \
-              resume 'swaymsg "output eDP-1 dpms on"'
+         timeout 600 'swaymsg "output * power off"' \
+              resume 'swaymsg "output * power on"'
 
 # exec swayidle -w timeout 600 '/usr/bin/systemctl suspend'
 
