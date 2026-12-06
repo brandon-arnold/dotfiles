@@ -33,3 +33,7 @@ NODE_PATH="$NPM_PACKAGES/lib/node_modules:$NODE_PATH"
 # Update man pages (optional)
 unset MANPATH # delete if you already modified MANPATH elsewhere in your config
 MANPATH="$NPM_PACKAGES/share/man:$(manpath)"
+
+
+# Added by Antigravity CLI installer
+export PATH="/home/brandon/.local/bin:$PATH"

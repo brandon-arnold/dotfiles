@@ -109,3 +109,7 @@ export PATH=$PATH:$(npm get prefix)/bin
 # shells too, and inside systemd (INVOCATION_ID), where tmux-claude-restore.service
 # runs it itself. Sessions that already exist are left alone.
 [[ -z $TMUX && -z $INVOCATION_ID ]] && ~/scripts/tmux-claude-state restore &>/dev/null &!
+
+
+# Added by Antigravity CLI installer
+export PATH="/home/brandon/.local/bin:$PATH"
