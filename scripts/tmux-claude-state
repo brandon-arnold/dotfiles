@@ -18,10 +18,27 @@ them after a reboot or power loss. Nothing here is run by hand:
            the old name and still works.
   restore  At login (.zprofile) or at boot (tmux-claude-restore.service on a
            host nobody logs in to). Recreates every recorded tmux session,
-           window and pane, each running `claude --resume <uuid>
-           --remote-control <window name>; exec zsh`. Sessions that already
+           window and pane, each running `claude --resume <uuid> --name <name>
+           --remote-control <name>; exec zsh`, where <name> is
+           "<tmux session>-<window name>". Sessions that already
            exist are left alone; a second concurrent restore exits.
   show     Print the recorded state (for looking, not needed day to day).
+
+Managing windows, for the switchboard and for agents asked to open or close a
+session. Each prints one JSON object, {"ok": true, ...} or {"ok": false,
+"error": "..."}, and takes fixed arguments only:
+
+  list     Every tmux window running Claude: tmux session, window, name, folder,
+           busy or idle, and its Remote Control link. Also the tmux sessions
+           that exist, for choosing where a new window goes.
+  spawn    --session S --name N --cwd DIR [--prompt TEXT]
+           A new window N in tmux session S running Claude in DIR, named and
+           Remote Controlled as "S-N", the same launch line restore uses.
+  revive   --uuid U --session S [--name N]
+           The same, resuming a past conversation. Already open: returns that
+           window. The folder and default name come from its transcript.
+  kill     --pane %ID  |  --session S --name N
+           Closes a window, only if Claude is running in it.
 
 State: ~/.local/state/tmux-claude/state.json   Log: ~/.local/state/tmux-claude/log
 
@@ -29,11 +46,15 @@ Hooks must print nothing on stdout: Claude adds SessionStart and
 UserPromptSubmit output to the conversation.
 """
 
+import argparse
 import fcntl
+import glob
 import json
 import os
+import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -271,7 +292,7 @@ def cmd_sync():
 
 
 def claude_bin():
-    return (shutil.which("claude") or
+    return (os.environ.get("TMUX_CLAUDE_BIN") or shutil.which("claude") or
             str(Path.home() / ".local/bin/claude"))
 
 
@@ -302,9 +323,13 @@ def cmd_restore():
         for widx, panes in sorted(windows.items()):
             for i, e in enumerate(panes):
                 # Remote Control is per process, so it is lost at reboot like
-                # everything else; name it after the window so the app lists it.
-                cmd = (f"{claude} --resume {e['uuid']} --remote-control "
-                       f"{shlex.quote(e['window_name'])}; exec {shell}")
+                # everything else. Name it "<tmux session>-<window name>" so the
+                # app lists it usefully. --name as well: on a resume, the
+                # session's own derived name ("secondbrain-f7") otherwise wins
+                # over the name given to --remote-control.
+                name = shlex.quote(f"{e['session']}-{e['window_name']}")
+                cmd = (f"{claude} --resume {e['uuid']} --name {name} "
+                       f"--remote-control {name}; exec {shell}")
                 if first:
                     tmux("new-session", "-d", "-s", sname, "-n", e["window_name"],
                          "-c", e["cwd"], cmd, check=True)
@@ -334,14 +359,203 @@ def cmd_show():
                   f"{e['uuid']}  {e['cwd']}  ({e['updated']})")
 
 
+# --- managing windows -------------------------------------------------------
+
+PROJECTS_DIR = Path(os.environ.get("TMUX_CLAUDE_PROJECTS_DIR",
+                                   Path.home() / ".claude/projects"))
+NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
+UUID_RE = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+
+
+class Refused(Exception):
+    """The request was understood and turned down; nothing was changed."""
+
+
+def remote_link(sess):
+    """Claude's per-process file gives the Remote Control ID as cse_<id>; the
+    page for it is claude.ai/code/session_<id>."""
+    b = sess.get("bridgeSessionId")
+    if not b:
+        return None
+    return "https://claude.ai/code/" + ("session_" + b[4:] if b.startswith("cse_") else b)
+
+
+def claude_windows():
+    rows = []
+    for pid, p in (live_panes() or {}).items():
+        sess = claude_session(p["pane_pid"])
+        if not sess:
+            continue
+        rows.append({"session": p["session"], "window": p["window"],
+                     "window_name": p["window_name"], "pane": p["pane"],
+                     "pane_id": pid, "uuid": sess["sessionId"],
+                     "name": sess.get("name"), "cwd": sess.get("cwd"),
+                     "status": sess.get("status"),       # busy, waiting or idle
+                     "waiting_for": sess.get("waitingFor"),  # e.g. "permission prompt"
+                     "status_since": (sess.get("statusUpdatedAt") or 0) // 1000 or None,
+                     "remote_control": remote_link(sess)})
+    return sorted(rows, key=pos)
+
+
+def tmux_sessions():
+    out = tmux("list-sessions", "-F", "#{session_name}")
+    return [s for s in (out or "").split("\n") if s]
+
+
+def window_names(session):
+    out = tmux("list-windows", "-t", f"={session}:", "-F", "#{window_name}")
+    return [n for n in (out or "").split("\n") if n]
+
+
+def launch(session, name, cwd, resume=None, prompt=None, wait=45):
+    """Open the window and wait for Claude to report itself in it."""
+    full = shlex.quote(f"{session}-{name}")
+    cmd = claude_bin()
+    if resume:
+        cmd += f" --resume {resume}"
+    cmd += f" --name {full} --remote-control {full}"
+    if prompt:
+        cmd += f" -- {shlex.quote(prompt)}"
+    cmd += f"; exec {os.environ.get('SHELL', '/bin/zsh')}"
+    pane = tmux("new-window", "-d", "-P", "-F", "#{pane_id}", "-t", f"={session}:",
+                "-n", name, "-c", str(cwd), cmd, check=True)
+    log(f"launch {session}:{name} {resume or 'new'} in {cwd}")
+    row, deadline = None, time.time() + wait
+    while time.time() < deadline:
+        time.sleep(0.5)
+        row = next((r for r in claude_windows() if r["pane_id"] == pane), None)
+        if row and row["remote_control"]:
+            return row
+        if tmux("display-message", "-p", "-t", pane, "#{pane_id}") is None:
+            raise RuntimeError("the window closed before Claude started")
+    if row:
+        return {**row, "note": "Claude is running but has not reported a Remote Control link yet"}
+    return {"session": session, "window_name": name, "pane_id": pane, "cwd": str(cwd),
+            "note": "the window is open but Claude has not reported in; "
+                    "it may be waiting at a prompt in the terminal"}
+
+
+def check_target(session, name):
+    if not NAME_RE.fullmatch(name or ""):
+        raise Refused("name must be lower-case letters, digits and hyphens, at most 40")
+    if session not in tmux_sessions():
+        raise Refused(f"no tmux session named {session!r}")
+    if name in window_names(session):
+        raise Refused(f"tmux session {session!r} already has a window named {name!r}")
+
+
+def cmd_list(_):
+    return {"host": socket.gethostname(), "tmux_sessions": tmux_sessions(),
+            "windows": claude_windows()}
+
+
+def cmd_spawn(a):
+    check_target(a.session, a.name)
+    cwd = Path(a.cwd).expanduser().resolve()
+    home = Path.home().resolve()
+    if not cwd.is_dir() or (cwd != home and home not in cwd.parents):
+        raise Refused(f"{a.cwd} is not a folder under the home directory")
+    return {"window": launch(a.session, a.name, cwd, prompt=a.prompt)}
+
+
+def transcript_facts(uuid):
+    """The folder a past conversation ran in and its last title."""
+    found = glob.glob(str(PROJECTS_DIR / "*" / f"{uuid}.jsonl"))
+    if not found:
+        raise Refused(f"no transcript for {uuid} on this machine")
+    cwd = title = None
+    with open(found[0], errors="replace") as f:
+        for line in f:
+            if '"cwd"' not in line and '"custom-title"' not in line:
+                continue
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            cwd = cwd or d.get("cwd")
+            if d.get("type") == "custom-title":
+                title = d.get("customTitle") or title
+    if not cwd or not Path(cwd).is_dir():
+        raise Refused(f"the folder that conversation ran in ({cwd}) is not here")
+    return cwd, title
+
+
+def cmd_revive(a):
+    if not UUID_RE.fullmatch(a.uuid):
+        raise Refused("uuid is not a session ID")
+    live = next((r for r in claude_windows() if r["uuid"] == a.uuid), None)
+    if live:
+        return {"window": live, "already_open": True}
+    cwd, title = transcript_facts(a.uuid)
+    name = a.name
+    if not name:
+        t = title or a.uuid[:8]
+        if t.startswith(a.session + "-"):
+            t = t[len(a.session) + 1:]
+        name = re.sub(r"[^a-z0-9]+", "-", t.lower()).strip("-")[:40]
+    check_target(a.session, name)
+    return {"window": launch(a.session, name, cwd, resume=a.uuid)}
+
+
+def cmd_kill(a):
+    rows = claude_windows()
+    if a.pane:
+        hit = [r for r in rows if r["pane_id"] == a.pane]
+    elif a.session and a.name:
+        hit = [r for r in rows if r["session"] == a.session and r["window_name"] == a.name]
+    else:
+        raise Refused("give --pane, or --session and --name")
+    if not hit:
+        raise Refused("no window running Claude matches that")
+    if len(hit) > 1:
+        raise Refused("more than one Claude pane matches; give --pane")
+    r = hit[0]
+    alone = len((tmux("list-panes", "-t", r["pane_id"], "-F", "#{pane_id}") or "").split("\n")) == 1
+    tmux("kill-window" if alone else "kill-pane", "-t", r["pane_id"], check=True)
+    log(f"kill {r['session']}:{r['window']}.{r['pane']} '{r['window_name']}' {r['uuid']}")
+    cmd_sync()
+    return {"window": r}
+
+
+def manage(name, argv):
+    ap = argparse.ArgumentParser(prog=f"tmux-claude-state {name}")
+    if name in ("spawn", "revive"):
+        ap.add_argument("--session", required=True)
+    if name == "spawn":
+        ap.add_argument("--name", required=True)
+        ap.add_argument("--cwd", required=True)
+        ap.add_argument("--prompt")
+    if name == "revive":
+        ap.add_argument("--uuid", required=True)
+        ap.add_argument("--name")
+    if name == "kill":
+        ap.add_argument("--pane")
+        ap.add_argument("--session")
+        ap.add_argument("--name")
+    args = ap.parse_args(argv)
+    try:
+        out, code = {"ok": True, **MANAGE[name](args)}, 0
+    except Refused as ex:
+        out, code = {"ok": False, "error": str(ex)}, 2
+    except Exception as ex:
+        log(f"{name} failed: {ex!r}")
+        out, code = {"ok": False, "error": f"{name} failed: {ex}"}, 1
+    print(json.dumps(out, indent=2))
+    sys.exit(code)
+
+
+MANAGE = {"list": cmd_list, "spawn": cmd_spawn, "revive": cmd_revive, "kill": cmd_kill}
+
 COMMANDS = {"record": cmd_record, "end": cmd_end, "sync": cmd_sync,
             "prune": cmd_sync,
             "restore": cmd_restore, "show": cmd_show}
 
 if __name__ == "__main__":
     name = sys.argv[1] if len(sys.argv) > 1 else ""
+    if name in MANAGE:
+        manage(name, sys.argv[2:])
     if name not in COMMANDS:
-        sys.exit(f"usage: tmux-claude-state {{{'|'.join(COMMANDS)}}}")
+        sys.exit(f"usage: tmux-claude-state {{{'|'.join([*COMMANDS, *MANAGE])}}}")
     try:
         COMMANDS[name]()
     except Exception as ex:  # a hook must never break Claude or tmux
