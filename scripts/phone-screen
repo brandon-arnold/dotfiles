@@ -1,0 +1,78 @@
+#!/bin/bash
+# phone-screen - put a window on a phone-shaped, in-memory screen and hand it to
+# Brandon's phone, for the steps in a browser only he can do (a texted code, a
+# captcha, an odd login page).
+#
+#   phone-screen ask "<what he needs to do>" [--match "<part of the window title>"]
+#       Moves the matching window (default: the focused one) to the in-memory screen,
+#       starts sharing that screen, and sends him a notification that opens it.
+#       Returns at once. Watch the page yourself to see when he is done; never ask
+#       him to say so.
+#   phone-screen done
+#       Stops sharing, puts the window back where it was, removes the screen.
+#   phone-screen status
+#
+# Sharing runs only between `ask` and `done`, only on the home-network address, and
+# behind its own username, password and encryption (~/.config/wayvnc/config).
+# The phone reaches it over its on-demand WireGuard tunnel to the house.
+# Never type a password or code into the page yourself: that is what this is for.
+set -euo pipefail
+W=${PHONE_SCREEN_WIDTH:-430}; H=${PHONE_SCREEN_HEIGHT:-932}; SCALE=${PHONE_SCREEN_SCALE:-2}
+PORT=5900; STATE=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/phone-screen
+export SWAYSOCK=${SWAYSOCK:-$(ls /run/user/"$(id -u)"/sway-ipc.*.sock 2>/dev/null | head -1)}
+export WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-wayland-1}
+[ -S "$SWAYSOCK" ] || { echo "no Sway session found on this machine" >&2; exit 1; }
+
+addr() {  # the address the phone can reach: home LAN first, then the tunnel's
+  ip -4 -o addr show scope global | awk '{print $4}' | cut -d/ -f1 \
+    | grep -E '^192\.168\.(1|7)\.' | sort -t. -k3,3n -k4,4n | head -1
+}
+headless() { swaymsg -t get_outputs -r | python3 -c 'import json,sys
+print(next((o["name"] for o in json.load(sys.stdin) if o["name"].startswith("HEADLESS")), ""))'; }
+
+case "${1:-}" in
+  ask)
+    msg=${2:?say what he needs to do}; match=""
+    [ "${3:-}" = "--match" ] && match=${4:?--match needs text}
+    a=$(addr); [ -n "$a" ] || { echo "not on the home network or its tunnel; the phone cannot reach this machine" >&2; exit 1; }
+    [ -f ~/.config/wayvnc/config ] || { echo "~/.config/wayvnc/config is missing" >&2; exit 1; }
+    # Which window, and where it lives now.
+    read -r con ws < <(swaymsg -t get_tree -r | MATCH="$match" python3 -c '
+import json,os,sys
+m=os.environ["MATCH"].lower(); best=None
+def walk(n, ws=None):
+    global best
+    if n.get("type")=="workspace": ws=n.get("name")
+    if n.get("pid") and n.get("type") in ("con","floating_con"):
+        if (m and m in (n.get("name") or "").lower() and best is None) or (not m and n.get("focused")):
+            best=(n["id"], ws)
+    for c in n.get("nodes",[])+n.get("floating_nodes",[]): walk(c, ws)
+walk(json.load(sys.stdin))
+print(*(best or ("","")))')
+    [ -n "$con" ] || { echo "no window found${match:+ with \"$match\" in its title}" >&2; exit 1; }
+    out=$(headless)
+    if [ -z "$out" ]; then swaymsg create_output >/dev/null; sleep 0.5; out=$(headless); fi
+    swaymsg output "$out" mode "$((W*SCALE))x$((H*SCALE))" scale "$SCALE" >/dev/null
+    mkdir -p "$STATE"; printf '%s\n%s\n%s\n' "$con" "$ws" "$out" > "$STATE/window"
+    swaymsg "[con_id=$con] move container to output $out" >/dev/null
+    swaymsg "[con_id=$con] fullscreen enable" >/dev/null || true
+    pkill -x wayvnc 2>/dev/null || true
+    setsid -f wayvnc -o "$out" "$a" "$PORT" >"$STATE/wayvnc.log" 2>&1
+    sleep 1; pgrep -x wayvnc >/dev/null || { echo "sharing did not start; see $STATE/wayvnc.log" >&2; exit 1; }
+    ~/scripts/phone-secret screen "vnc://$a:$PORT" "$msg"
+    echo "sharing $out at $a:$PORT; run 'phone-screen done' when the page has moved on" >&2 ;;
+  done)
+    pkill -x wayvnc 2>/dev/null || true
+    if [ -f "$STATE/window" ]; then
+      { read -r con; read -r ws; read -r out; } < "$STATE/window"
+      swaymsg "[con_id=$con] fullscreen disable" >/dev/null 2>&1 || true
+      [ -n "$ws" ] && swaymsg "[con_id=$con] move container to workspace $ws" >/dev/null 2>&1 || true
+      swaymsg output "$out" unplug >/dev/null 2>&1 || true
+      rm -f "$STATE/window"
+    fi
+    echo "sharing stopped" >&2 ;;
+  status)
+    pgrep -x wayvnc >/dev/null && echo "sharing: yes" || echo "sharing: no"
+    echo "in-memory screen: $(headless || true)"; echo "address for the phone: $(addr || true)" ;;
+  *) sed -n 2,19p "$0" >&2; exit 2 ;;
+esac
