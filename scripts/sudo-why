@@ -1,0 +1,17 @@
+#!/bin/sh
+# why "<reason>" -- <command> [args...]
+# Deployed root-owned as /usr/local/bin/why (see ~/scripts/duo-sudo-approve):
+#     sudo install -o root -g root -m 755 ~/scripts/sudo-why /usr/local/bin/why
+# Runs <command> unchanged. The reason exists only so that it appears, in front of the
+# command, in the approval push that sudo sends to Brandon's phone.
+# The reason is the asking agent's own words; what runs is everything after the "--".
+if [ "$#" -lt 3 ] || [ "$2" != "--" ]; then
+    echo 'usage: sudo why "<short reason>" -- <command> [args...]' >&2
+    exit 64
+fi
+if [ "${#1}" -gt 80 ]; then
+    echo 'why: keep the reason to 80 characters or fewer' >&2
+    exit 64
+fi
+shift 2
+exec "$@"

@@ -1,0 +1,110 @@
+#!/usr/bin/python3 -I
+"""Ask Brandon's phone, through Duo, to approve the sudo command now being requested.
+
+Run by pam_exec from /etc/pam.d/sudo, as root, inside the sudo process's own tree.
+Exit 0 = approved (sudo runs the command). Anything else = not approved, and sudo
+goes on to the next line of its setup (the password).
+
+The command shown on the phone is read from the sudo process itself
+(/proc/<parent>/cmdline), not from anything the caller can set afterwards.
+If the command is `why "<reason>" -- <command>` (see ~/scripts/sudo-why), the reason
+is shown first, as its own field. Every answer from Duo is logged:
+    journalctl -t duo-sudo-approve
+
+Because pam_exec runs this AS ROOT during sudo auth, the copy PAM points at must be
+root-owned and not user-writable. This ~/scripts copy is the canonical (yadm-tracked)
+source; deploy it, and its companion, before referencing it from PAM:
+    sudo install -o root -g root -m 755 ~/scripts/duo-sudo-approve /usr/local/sbin/duo-sudo-approve
+    sudo install -o root -g root -m 755 ~/scripts/sudo-why /usr/local/bin/why
+
+/etc/pam.d/sudo, above the existing auth lines. The first line skips Duo when a
+terminal is attached, so only a sudo with no terminal (an agent's) goes to the phone:
+    auth  [success=1 default=ignore]  pam_succeed_if.so quiet tty =~ /dev/*
+    auth  sufficient                  pam_exec.so quiet /usr/local/sbin/duo-sudo-approve
+
+Config, root-only (chmod 600): /etc/duo/sudo-approve.conf, from an "Auth API"
+application in Duo's admin page with user access enabled:
+    [duo]
+    ikey = ...
+    skey = ...
+    host = api-XXXXXXXX.duosecurity.com
+    username = <Duo username>
+In that application's policy, turn off "Limit available authentication methods based
+on risk": with it on, two unanswered pushes make Duo refuse every later push
+("push harassment") until the state is cleared in the admin page.
+
+Standard library only. Duo Auth API, /auth/v2/auth.
+"""
+import base64, configparser, email.utils, hashlib, hmac, json, os, shlex, socket, sys
+import syslog, urllib.error, urllib.parse, urllib.request
+
+CONF = "/etc/duo/sudo-approve.conf"
+SUDO_FLAGS_WITH_VALUE = {"-u", "-g", "-h", "-p", "-C", "-D", "-R", "-T", "-U", "-r", "-t"}
+
+
+def requested(argv):
+    """Split sudo's own argv into (reason, command words). argv[0] is 'sudo'."""
+    i = 1
+    while i < len(argv) and argv[i].startswith("-"):
+        if argv[i] == "--":
+            i += 1
+            break
+        i += 2 if argv[i] in SUDO_FLAGS_WITH_VALUE else 1
+    words = argv[i:]
+    opts = argv[1:i]
+    reason = ""
+    if len(words) >= 4 and os.path.basename(words[0]) == "why" and words[2] == "--":
+        reason, words = words[1], words[3:]
+    return reason, words, opts
+
+
+def sudo_argv(pid):
+    if os.path.realpath(f"/proc/{pid}/exe") != "/usr/bin/sudo":
+        raise SystemExit("duo-sudo-approve: not called from sudo")
+    raw = open(f"/proc/{pid}/cmdline", "rb").read().split(b"\0")
+    return [a.decode(errors="replace") for a in raw[:-1]]
+
+
+def main():
+    dry = "--dry-run" in sys.argv
+    argv = sys.argv[sys.argv.index("--argv") + 1:] if "--argv" in sys.argv else sudo_argv(os.getppid())
+    reason, words, opts = requested(argv)
+    # The machine is already on the push, in the "<user> on <machine>" line.
+    # The reason goes first and is short, so a long command cannot push it off the screen.
+    info = {}
+    if reason:
+        info["Why"] = reason[:80]
+    info["Command"] = shlex.join(words) if words else "(no command: " + shlex.join(argv) + ")"
+    if opts:
+        info["Sudo options"] = shlex.join(opts)
+    if dry:
+        print(json.dumps(info, indent=1)); return 0
+    if os.environ.get("PAM_TYPE") != "auth":
+        return 1
+    c = configparser.ConfigParser(); c.read(CONF); d = c["duo"]
+    ikey, skey, host, user = (d[k].strip() for k in ("ikey", "skey", "host", "username"))
+    params = {"username": user, "factor": "push", "device": "auto",
+              "type": "Root command", "display_username": f"{os.environ.get('PAM_USER', '?')} on {socket.gethostname()}",
+              "pushinfo": urllib.parse.urlencode(info)}
+    date = email.utils.formatdate()
+    q = "&".join(f"{urllib.parse.quote(k, '~')}={urllib.parse.quote(v, '~')}" for k, v in sorted(params.items()))
+    sig = hmac.new(skey.encode(), "\n".join([date, "POST", host.lower(), "/auth/v2/auth", q]).encode(), hashlib.sha1).hexdigest()
+    req = urllib.request.Request(f"https://{host}/auth/v2/auth", data=q.encode(), method="POST", headers={
+        "Date": date, "Authorization": "Basic " + base64.b64encode(f"{ikey}:{sig}".encode()).decode(),
+        "Content-Type": "application/x-www-form-urlencoded"})
+    try:
+        with urllib.request.urlopen(req, timeout=75) as r:
+            resp = json.load(r).get("response", {})
+        ok = resp.get("result") == "allow"
+        note = f"{resp.get('result')}: {resp.get('status')}: {resp.get('status_msg')}"
+    except urllib.error.HTTPError as e:
+        ok, note = False, f"HTTP {e.code}: {e.read().decode(errors='replace')[:200]}"
+    except Exception as e:      # Duo unreachable: not approved, sudo falls through to the password
+        ok, note = False, f"error: {e!r}"
+    syslog.openlog("duo-sudo-approve", facility=syslog.LOG_AUTHPRIV)
+    syslog.syslog(syslog.LOG_NOTICE if ok else syslog.LOG_WARNING,
+                  f"{'approved' if ok else 'NOT approved'} ({note}) command: {info['Command'][:300]}")
+    return 0 if ok else 1
+
+
+sys.exit(main())
