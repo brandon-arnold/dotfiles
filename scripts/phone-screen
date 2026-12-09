@@ -17,7 +17,7 @@
 # The phone reaches it over its on-demand WireGuard tunnel to the house.
 # Never type a password or code into the page yourself: that is what this is for.
 set -euo pipefail
-W=${PHONE_SCREEN_WIDTH:-626}; H=${PHONE_SCREEN_HEIGHT:-890}; SCALE=${PHONE_SCREEN_SCALE:-3}
+W=${PHONE_SCREEN_WIDTH:-890}; H=${PHONE_SCREEN_HEIGHT:-626}; SCALE=${PHONE_SCREEN_SCALE:-3}
 PORT=5900; STATE=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/phone-screen
 export SWAYSOCK=${SWAYSOCK:-$(ls /run/user/"$(id -u)"/sway-ipc.*.sock 2>/dev/null | head -1)}
 export WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-wayland-1}
@@ -62,7 +62,7 @@ print(*(best or ("","")))')
     # The link names a screen saved in Screens 5 on the phone ("laptop": this machine's
     # address, port and sign-in), so one tap lands on the window with nothing to type.
     # PHONE_SCREEN_LINK=address sends vnc://<address>:<port> instead.
-    link="screens://${PHONE_SCREEN_SAVED:-laptop}"; [ "${PHONE_SCREEN_LINK:-}" = address ] && link="vnc://$a:$PORT"
+    link="vnc://brandon@$a:$PORT"
     ~/scripts/phone-secret screen "$link" "$msg"
     echo "sharing $out at $a:$PORT; run 'phone-screen done' when the page has moved on" >&2 ;;
   done)
