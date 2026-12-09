@@ -8,6 +8,12 @@
 #       starts sharing that screen, and sends him a notification that opens it.
 #       Returns at once. Watch the page yourself to see when he is done; never ask
 #       him to say so.
+#   phone-screen window
+#       Run this BEFORE the first Chrome-extension call of a browsing session (before
+#       tabs_context_mcp createIfEmpty). It opens a Chrome window of its own; the
+#       extension makes its tab group in the window focused last, so your tabs land
+#       there and not among his. The placeholder tab closes itself after 12 seconds.
+#       Later, `ask --match "<your tab's title>"` shares that window and nothing else.
 #   phone-screen done
 #       Stops sharing, puts the window back where it was, removes the screen.
 #   phone-screen status
@@ -67,8 +73,15 @@ print(*(best or ("","")))')
     ( umask 077; sed -i "s/^password=.*/password=$pw/; s/^username=.*/username=$un/" ~/.config/wayvnc/config )
     setsid -f wayvnc -v -o "$out" "$a" "$PORT" >"$STATE/wayvnc.log" 2>&1
     sleep 1; pgrep -x wayvnc >/dev/null || { echo "sharing did not start; see $STATE/wayvnc.log" >&2; exit 1; }
-    printf 'vnc://%s:%s@%s:%s' "$un" "$pw" "$a" "$PORT" | ~/scripts/phone-secret screen "$msg"
+    if [ "${PHONE_SCREEN_NOTIFY:-1}" = 0 ]; then echo "notification skipped (PHONE_SCREEN_NOTIFY=0)" >&2; else
+      printf 'vnc://%s:%s@%s:%s' "$un" "$pw" "$a" "$PORT" | ~/scripts/phone-secret screen "$msg"
+    fi
     echo "sharing $out at $a:$PORT; run 'phone-screen done' when the page has moved on" >&2 ;;
+  window)
+    seed=$HOME/.local/share/phone-screen/seed.html
+    [ -f "$seed" ] || { echo "$seed is missing" >&2; exit 1; }
+    DISPLAY=${DISPLAY:-:0} setsid -f google-chrome-stable --new-window "file://$seed" >/dev/null 2>&1
+    echo "window opened; make your tab group within 12 seconds" >&2 ;;
   done)
     pkill -x wayvnc 2>/dev/null || true
     sed -i "s/^password=.*/password=$(python3 -c 'import secrets; print(secrets.token_hex(16))')/" ~/.config/wayvnc/config 2>/dev/null || true
@@ -83,5 +96,5 @@ print(*(best or ("","")))')
   status)
     pgrep -x wayvnc >/dev/null && echo "sharing: yes" || echo "sharing: no"
     echo "in-memory screen: $(headless || true)"; echo "address for the phone: $(addr || true)" ;;
-  *) sed -n 2,19p "$0" >&2; exit 2 ;;
+  *) sed -n 2,25p "$0" >&2; exit 2 ;;
 esac
