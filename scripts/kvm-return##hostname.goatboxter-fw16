@@ -20,8 +20,11 @@
 # 2026-11-03. On 2026-12-08 `right` left the dark right Dell dark AND put the
 # working left one into a flashing loop that only a dock replug cleared; the
 # right Dell came back only after reseating both HDMI cables at the KVM input
-# for this machine. So it is NOT run automatically, and the cable reseat is the
-# first thing to try, not this.
+# for this machine. On 2026-12-09 (right dark again) a DPMS `power off/on` of
+# either side did nothing, except that the right Dell lit briefly while the
+# left was powered off; `monitors` then brought both back. So it is NOT run
+# automatically; when one Dell is dark run `monitors`, never a single side,
+# and reseat the HDMI cables at the KVM if that fails.
 export SWAYSOCK=${SWAYSOCK:-$(ls /run/user/$(id -u)/sway-ipc.*.sock 2>/dev/null | head -1)}
 [ -S "$SWAYSOCK" ] || exit 0
 
