@@ -13,7 +13,7 @@
 #   phone-screen status
 #
 # Sharing runs only between `ask` and `done`, only on the home-network address, and
-# behind its own username, password and encryption (~/.config/wayvnc/config).
+# behind encryption and a password made fresh for each hand-off, carried in the link.
 # The phone reaches it over its on-demand WireGuard tunnel to the house.
 # Never type a password or code into the page yourself: that is what this is for.
 set -euo pipefail
@@ -57,16 +57,16 @@ print(*(best or ("","")))')
     swaymsg "[con_id=$con] move container to output $out" >/dev/null
     swaymsg "[con_id=$con] fullscreen enable" >/dev/null || true
     pkill -x wayvnc 2>/dev/null || true
+    # A fresh password for this hand-off only; it travels in the link and dies at `done`.
+    pw=$(python3 -c 'import secrets; print(secrets.token_hex(16))')
+    ( umask 077; sed -i "s/^password=.*/password=$pw/" ~/.config/wayvnc/config )
     setsid -f wayvnc -o "$out" "$a" "$PORT" >"$STATE/wayvnc.log" 2>&1
     sleep 1; pgrep -x wayvnc >/dev/null || { echo "sharing did not start; see $STATE/wayvnc.log" >&2; exit 1; }
-    # The link names a screen saved in Screens 5 on the phone ("laptop": this machine's
-    # address, port and sign-in), so one tap lands on the window with nothing to type.
-    # PHONE_SCREEN_LINK=address sends vnc://<address>:<port> instead.
-    link="vnc://brandon@$a:$PORT"
-    ~/scripts/phone-secret screen "$link" "$msg"
+    printf 'vnc://brandon:%s@%s:%s' "$pw" "$a" "$PORT" | ~/scripts/phone-secret screen "$msg"
     echo "sharing $out at $a:$PORT; run 'phone-screen done' when the page has moved on" >&2 ;;
   done)
     pkill -x wayvnc 2>/dev/null || true
+    sed -i "s/^password=.*/password=$(python3 -c 'import secrets; print(secrets.token_hex(16))')/" ~/.config/wayvnc/config 2>/dev/null || true
     if [ -f "$STATE/window" ]; then
       { read -r con; read -r ws; read -r out; } < "$STATE/window"
       swaymsg "[con_id=$con] fullscreen disable" >/dev/null 2>&1 || true
