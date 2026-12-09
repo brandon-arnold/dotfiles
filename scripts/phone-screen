@@ -59,7 +59,11 @@ print(*(best or ("","")))')
     pkill -x wayvnc 2>/dev/null || true
     setsid -f wayvnc -o "$out" "$a" "$PORT" >"$STATE/wayvnc.log" 2>&1
     sleep 1; pgrep -x wayvnc >/dev/null || { echo "sharing did not start; see $STATE/wayvnc.log" >&2; exit 1; }
-    ~/scripts/phone-secret screen "vnc://$a:$PORT" "$msg"
+    # The link names a screen saved in Screens 5 on the phone ("laptop": this machine's
+    # address, port and sign-in), so one tap lands on the window with nothing to type.
+    # PHONE_SCREEN_LINK=address sends vnc://<address>:<port> instead.
+    link="screens://${PHONE_SCREEN_SAVED:-laptop}"; [ "${PHONE_SCREEN_LINK:-}" = address ] && link="vnc://$a:$PORT"
+    ~/scripts/phone-secret screen "$link" "$msg"
     echo "sharing $out at $a:$PORT; run 'phone-screen done' when the page has moved on" >&2 ;;
   done)
     pkill -x wayvnc 2>/dev/null || true
