@@ -17,7 +17,7 @@
 # The phone reaches it over its on-demand WireGuard tunnel to the house.
 # Never type a password or code into the page yourself: that is what this is for.
 set -euo pipefail
-W=${PHONE_SCREEN_WIDTH:-430}; H=${PHONE_SCREEN_HEIGHT:-932}; SCALE=${PHONE_SCREEN_SCALE:-2}
+W=${PHONE_SCREEN_WIDTH:-626}; H=${PHONE_SCREEN_HEIGHT:-890}; SCALE=${PHONE_SCREEN_SCALE:-3}
 PORT=5900; STATE=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/phone-screen
 export SWAYSOCK=${SWAYSOCK:-$(ls /run/user/"$(id -u)"/sway-ipc.*.sock 2>/dev/null | head -1)}
 export WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-wayland-1}
