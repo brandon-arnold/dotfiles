@@ -55,7 +55,9 @@ print(*(best or ("","")))')
     swaymsg output "$out" mode "$((W*SCALE))x$((H*SCALE))" scale "$SCALE" >/dev/null
     mkdir -p "$STATE"; printf '%s\n%s\n%s\n' "$con" "$ws" "$out" > "$STATE/window"
     swaymsg "[con_id=$con] move container to output $out" >/dev/null
-    swaymsg "[con_id=$con] fullscreen enable" >/dev/null || true
+    # Not fullscreen: Chrome hides its address bar and extension buttons in fullscreen,
+    # and he needs both (to see which site it is, and to reach the password manager).
+    swaymsg "[con_id=$con] fullscreen disable, floating disable, focus" >/dev/null || true
     pkill -x wayvnc 2>/dev/null || true
     # A fresh password for this hand-off only; it travels in the link and dies at `done`.
     pw=$(python3 -c 'import secrets; print(secrets.token_hex(16))')
