@@ -2,8 +2,9 @@
 # the DP-N numbers the dock's monitors get depend on MST probe order and
 # have changed across reboots (DP-10/11, DP-12/13, DP-9/10 ...).
 # Get the identifiers from: swaymsg -t get_outputs  (make, model, serial)
-# Both Dells hang off one DP link through the dock; Sway rejects anything above
-# 60 Hz on either of them (tested 100/120/144 on 2026-10-21), so pin 60 Hz.
+# Through a USB4 dock (Plugable TBT4-UDZ) each Dell gets its own DP link and
+# 144 Hz works on both. The old Anker 575 (2-lane DP alt mode) rejected anything
+# above 60 Hz, and a profile naming 144 fails as a whole on it.
 
 # Laptop panel pinned to 60 Hz on its own to save battery (about 1 W against
 # 165 Hz). For a game: swaymsg output eDP-1 mode 2560x1600@165Hz
@@ -14,16 +15,16 @@ profile mobile {
 # Docked: both Dell AW2721D monitors, laptop panel off.
 profile docked {
         output "BOE NE160QDM-NZ6 Unknown" disable
-        output "Dell Inc. Dell AW2721D #GTIYMxgwABVe" enable mode 2560x1440@60Hz position 0,0
-        output "Dell Inc. Dell AW2721D #GjMYMxgwAAMb" enable mode 2560x1440@60Hz position 2560,0
+        output "Dell Inc. Dell AW2721D #GTIYMxgwABVe" enable mode 2560x1440@144Hz position 0,0
+        output "Dell Inc. Dell AW2721D #GjMYMxgwAAMb" enable mode 2560x1440@144Hz position 2560,0
 }
 
 profile docked_left_only {
         output "BOE NE160QDM-NZ6 Unknown" disable
-        output "Dell Inc. Dell AW2721D #GTIYMxgwABVe" enable mode 2560x1440@60Hz position 0,0
+        output "Dell Inc. Dell AW2721D #GTIYMxgwABVe" enable mode 2560x1440@144Hz position 0,0
 }
 
 profile docked_right_only {
         output "BOE NE160QDM-NZ6 Unknown" disable
-        output "Dell Inc. Dell AW2721D #GjMYMxgwAAMb" enable mode 2560x1440@60Hz position 0,0
+        output "Dell Inc. Dell AW2721D #GjMYMxgwAAMb" enable mode 2560x1440@144Hz position 0,0
 }
