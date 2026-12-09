@@ -61,10 +61,13 @@ print(*(best or ("","")))')
     pkill -x wayvnc 2>/dev/null || true
     # A fresh password for this hand-off only; it travels in the link and dies at `done`.
     pw=$(python3 -c 'import secrets; print(secrets.token_hex(16))')
-    ( umask 077; sed -i "s/^password=.*/password=$pw/" ~/.config/wayvnc/config )
-    setsid -f wayvnc -o "$out" "$a" "$PORT" >"$STATE/wayvnc.log" 2>&1
+    # A fresh username too: Screens 5 seems to remember the password it last used for a
+    # given address and username, and then ignores the one in the link.
+    un=$(python3 -c 'import secrets,string; print("".join(secrets.choice(string.ascii_lowercase) for _ in range(10)))')
+    ( umask 077; sed -i "s/^password=.*/password=$pw/; s/^username=.*/username=$un/" ~/.config/wayvnc/config )
+    setsid -f wayvnc -v -o "$out" "$a" "$PORT" >"$STATE/wayvnc.log" 2>&1
     sleep 1; pgrep -x wayvnc >/dev/null || { echo "sharing did not start; see $STATE/wayvnc.log" >&2; exit 1; }
-    printf 'vnc://brandon:%s@%s:%s' "$pw" "$a" "$PORT" | ~/scripts/phone-secret screen "$msg"
+    printf 'vnc://%s:%s@%s:%s' "$un" "$pw" "$a" "$PORT" | ~/scripts/phone-secret screen "$msg"
     echo "sharing $out at $a:$PORT; run 'phone-screen done' when the page has moved on" >&2 ;;
   done)
     pkill -x wayvnc 2>/dev/null || true
