@@ -1,0 +1,7 @@
+# Long-running user services whose up/down state ops-sweep-units reports to Axiom.
+# One unit per line.
+bna-agent-runner.service
+paseo.service
+hermes-gateway.service
+openclaw-gateway.service
+ops-logship.service

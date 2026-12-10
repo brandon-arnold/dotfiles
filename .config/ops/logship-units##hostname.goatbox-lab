@@ -1,0 +1,22 @@
+# Units whose journal lines ops-logship ships to Axiom (bna-ops-logs).
+# One per line, as user:<unit> or system:<unit>.
+user:omi-hub.service
+user:omi-agent.service
+user:omi-yeoman.service
+user:bna-agent-runner.service
+user:paseo.service
+user:hermes-gateway.service
+user:openclaw-gateway.service
+user:llama-swap.service
+user:dropbox.service
+user:omi-export.service
+user:omi-export-full.service
+user:purser.service
+user:sb-snapshot.service
+user:mechmarket-watch.service
+user:mechmarket-daily.service
+user:whatsapp-bridge-check.service
+user:zn-ops-pgdump.service
+user:ops-probe-health-auto-export.service
+system:personal-backup.service
+system:system-image-backup.service

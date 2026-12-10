@@ -3,7 +3,7 @@ Description=Ship journal lines of the instrumented units to Axiom (bna-ops-logs)
 After=network-online.target
 
 [Service]
-ExecStart=%h/scripts/ops-logship user:omi-hub.service user:omi-agent.service user:omi-yeoman.service user:bna-agent-runner.service user:paseo.service user:hermes-gateway.service user:openclaw-gateway.service user:llama-swap.service user:dropbox.service user:omi-export.service user:omi-export-full.service user:purser.service user:sb-snapshot.service user:mechmarket-watch.service user:mechmarket-daily.service user:whatsapp-bridge-check.service user:zn-ops-pgdump.service user:ops-probe-health-auto-export.service system:personal-backup.service system:system-image-backup.service
+ExecStart=%h/scripts/ops-logship
 Restart=always
 RestartSec=15
 

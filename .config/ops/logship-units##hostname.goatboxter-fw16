@@ -1,0 +1,11 @@
+# Units whose journal lines ops-logship ships to Axiom (bna-ops-logs).
+# One per line, as user:<unit> or system:<unit>.
+user:bna-agent-runner.service
+user:paseo.service
+user:hermes-gateway.service
+user:openclaw-gateway.service
+user:zn-fpga-orchestrator.service
+user:zn-fpga-ws-report.service
+system:personal-backup.service
+system:system-image-backup.service
+system:system-backup-nas-sync.service

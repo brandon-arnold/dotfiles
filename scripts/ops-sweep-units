@@ -4,8 +4,15 @@
 # The detectors in Axiom alert on a "down", and on the sweep itself going quiet
 # (which on an always-on machine means the machine or its network is down).
 #
-#   ops-sweep-units <unit> [<unit> ...]
+#   ops-sweep-units [<unit> ...]
+#
+# With no arguments the units come from ~/.config/ops/sweep-units, one per line
+# (a per-host file: sweep-units##hostname.<host> in yadm).
 EMIT="$(dirname "$(readlink -f "$0")")/ops-emit"
+if [ $# -eq 0 ]; then
+    mapfile -t units < <(grep -v -E '^[[:space:]]*(#|$)' "${HOME}/.config/ops/sweep-units" 2>/dev/null)
+    set -- "${units[@]}"
+fi
 for u in "$@"; do
     state=$(systemctl --user is-active "$u" 2>/dev/null)
     if [ "${state}" = active ]; then

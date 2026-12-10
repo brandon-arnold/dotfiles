@@ -3,7 +3,9 @@
 bna-ops-logs, one event per line, so what a job or service printed can be read
 somewhere other than journalctl on the machine it ran on.
 
-    ops-logship user:omi-hub.service system:personal-backup.service ...
+    ops-logship [user:omi-hub.service system:personal-backup.service ...]
+
+With no arguments the units come from ~/.config/ops/logship-units.
 
 Follows the journal (stdout, stderr and systemd's own lines about each unit),
 batches for a few seconds, and posts. The journal cursor is saved after every
@@ -38,7 +40,14 @@ def text(v):
 
 
 def main():
-    units = [a.split(":", 1) for a in sys.argv[1:]]
+    names = sys.argv[1:]
+    if not names:                                 # per-host list, kept in yadm as
+        try:                                      # logship-units##hostname.<host>
+            names = [l.strip() for l in open(os.path.expanduser("~/.config/ops/logship-units"))
+                     if l.strip() and not l.lstrip().startswith("#")]
+        except OSError:
+            names = []
+    units = [a.split(":", 1) for a in names]
     if not units:
         sys.exit(__doc__)
     os.makedirs(STATE, exist_ok=True)

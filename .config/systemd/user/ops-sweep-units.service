@@ -3,4 +3,4 @@ Description=Report to Axiom which long-running services are up
 
 [Service]
 Type=oneshot
-ExecStart=%h/scripts/ops-sweep-units omi-hub.service omi-agent.service omi-yeoman.service bna-agent-runner.service paseo.service hermes-gateway.service openclaw-gateway.service llama-swap.service dropbox.service ops-logship.service
+ExecStart=%h/scripts/ops-sweep-units
