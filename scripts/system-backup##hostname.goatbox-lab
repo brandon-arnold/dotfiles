@@ -132,6 +132,7 @@ if ! findmnt -t cifs "${BACKUP_ROOT_PATH%/}" >/dev/null 2>&1; then
     if ! mount "${BACKUP_ROOT_PATH%/}" 2>/dev/null \
        || ! findmnt -t cifs "${BACKUP_ROOT_PATH%/}" >/dev/null 2>&1; then
         echo "${BACKUP_ROOT_PATH} is not a mounted CIFS share (TrueNAS unreachable?); skipping"
+        /home/brandon/scripts/ops-emit --mark system-image-backup.service skipped "backup share not mounted (TrueNAS unreachable?)"
         exit 0
     fi
 fi
@@ -149,6 +150,7 @@ if ! /home/brandon/scripts/touch-date-check \
      -s "${SECONDS_BETWEEN_BACKUPS}"
 then
     echo "Canceling, as not enough time has elapsed since last backup."
+    /home/brandon/scripts/ops-emit --mark system-image-backup.service skipped "not due: last image is under ${DAYS_BETWEEN_BACKUPS} days old"
     exit 0
 fi
 

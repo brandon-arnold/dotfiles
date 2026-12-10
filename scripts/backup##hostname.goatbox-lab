@@ -118,6 +118,7 @@ echo "personal backup (full / mirror) on $(date)"
 # shellcheck disable=SC2086  # SSH_OPTS is an intentional word-split option list
 if ! ssh ${SSH_OPTS} "${NAS_USER}@${NAS_HOST}" true 2>/dev/null; then
     echo "NAS unreachable as ${NAS_USER}@${NAS_HOST}, skipping backup"
+    /home/brandon/scripts/ops-emit --mark personal-backup.service skipped "NAS unreachable as ${NAS_USER}@${NAS_HOST}"
     exit 0
 fi
 

@@ -1,0 +1,9 @@
+[Unit]
+Description=Hourly probe of the Health Auto Export feed
+
+[Timer]
+OnCalendar=*:20
+Persistent=true
+
+[Install]
+WantedBy=timers.target

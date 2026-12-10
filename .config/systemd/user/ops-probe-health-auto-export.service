@@ -1,0 +1,8 @@
+[Unit]
+Description=Probe: is Health Auto Export still landing in Dropbox (reports to Axiom)
+# Temporary home. Moves to the TrueNAS when it has containers; see
+# secondbrain 02_areas/infrastructure/truenas-virtualization-license-gate.md
+
+[Service]
+Type=oneshot
+ExecStart=%h/scripts/ops-probe-fresh health-auto-export 24 "%h/Dropbox/Apps/Health Auto Export/Health Auto Export/Apple Health/daily" "HealthAutoExport-2*.json"
