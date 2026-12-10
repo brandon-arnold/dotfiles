@@ -1,0 +1,6 @@
+[Unit]
+Description=MechMarket watch: daily report
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/scripts/mechmarket-watch/mmwatch.py daily

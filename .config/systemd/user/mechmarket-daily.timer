@@ -1,0 +1,9 @@
+[Unit]
+Description=MechMarket daily report, 18:30
+
+[Timer]
+OnCalendar=*-*-* 18:30
+Persistent=true
+
+[Install]
+WantedBy=timers.target

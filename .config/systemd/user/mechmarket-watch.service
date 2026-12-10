@@ -1,0 +1,6 @@
+[Unit]
+Description=MechMarket watch: export new posts, alert on want-list hits
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/scripts/mechmarket-watch/mmwatch.py hourly
