@@ -37,12 +37,13 @@ are the ones system work here normally lands in:
 Tasks from this project go to `~/Dropbox/Documents/EmacsOrg/agenda/personal.org`
 under `* IT`, tagged `:IT:`. The skill covers the rest of the routing.
 
-## Host-specific memory is per-host and has drifted
+## Memory here is a local cache; shared memory is secondbrain
 
-`~/.claude/projects/-home-brandon-scripts/memory/` does **not** sync — goatbox-lab
-has its own store. Same standing rule as secondbrain: apply every memory correction
-on **both** hosts, index line included, and check whether the other host already has
-a memory on the subject before writing a new one.
+`~/.claude/projects/-home-brandon-scripts/memory/` is per-machine, and nothing but
+Claude on this host reads it. Keep it to this box's own matter: session state, local
+quirks, working-style pointers. Anything any other agent — the other machine, Muse, a
+phone or cloud session — would need belongs in secondbrain (see above). The old rule
+to mirror memory writes onto both hosts is retired (2026-12-07).
 
 ## Working style
 
