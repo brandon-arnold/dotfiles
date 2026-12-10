@@ -28,6 +28,23 @@ def log(stage, msg):
     print(f"[{stage}] {msg}", flush=True)
 
 
+def first_word(s) -> str:
+    """Only the first word of something said goes into a log line: the journal
+    is shipped to Axiom, and what was said stays on this machine."""
+    w = (s or "").split()
+    return w[0] if w else ""
+
+
+def ops_event(job: str, result: str, detail: str = "") -> None:
+    """One event to Axiom (bna-ops-events) through ~/scripts/ops-emit. Fire and
+    forget: never blocks or fails the caller. Keep detail free of what was said."""
+    try:
+        subprocess.Popen([os.path.expanduser("~/scripts/ops-emit"), "omi-hub", job, result, detail[:300]],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+
+
 def normalize(text):
     text = re.sub(r"[^a-z0-9' ]+", " ", text.lower())
     return re.sub(r"\s+", " ", text).strip()
@@ -381,7 +398,8 @@ class CommandRoute:
             return proj
         return self.default_project
 
-    def handle_journal(self, env, payload, now):
+    def handle_journal(self, env, payload, now, source="watch-shortcut",
+                       label="watch", cid=None, dedup=True):
         """A journal entry dictated from the watch, handed to omi-yeoman.
 
         Same treatment a Captain's Log gets, minus every fragile part: no cue
@@ -396,15 +414,15 @@ class CommandRoute:
             return False
         key = normalize(text)
         last = self.recent.get(key)
-        if last is not None and now - last < self.dedup_window:
+        if dedup and last is not None and now - last < self.dedup_window:
             log("journal", f"duplicate dictation within {now - last:.0f}s, ignored")
             return False
         self.recent[key] = now
-        cid = "watch-%d" % time.time_ns()
+        cid = cid or "%s-%d" % (label, time.time_ns())
         iso = datetime.now().astimezone().isoformat()
         conv = {
             "id": cid,
-            "source": "watch-shortcut",
+            "source": source,
             "language": "en",
             "created_at": iso, "started_at": iso, "finished_at": iso,
             "structured": {"title": "", "overview": "", "action_items": []},
@@ -419,10 +437,13 @@ class CommandRoute:
         with open(tmp, "w") as f:
             json.dump(job, f)
         os.replace(tmp, path)
-        log("journal", f"watch entry enqueued ({len(text)} chars) {cid}")
+        log("journal", f"{label} entry enqueued ({len(text)} chars) {cid}")
+        ops_event("journal-enqueued", "ok", f"{label} entry, {len(text)} chars")
         return True
 
-    def handle(self, env, payload, now):
+    def handle(self, env, payload, now, project=None,
+               source="watch-shortcut", wake="watch", ack=False, dedup=True,
+               job_id=None):
         """Returns True when a command was enqueued."""
         if not self.enabled or not isinstance(payload, dict):
             return False
@@ -439,23 +460,138 @@ class CommandRoute:
         # is one command, not two.
         key = normalize(text)
         last = self.recent.get(key)
-        if last is not None and now - last < self.dedup_window:
+        if dedup and last is not None and now - last < self.dedup_window:
             log("command", f"duplicate within {now - last:.0f}s, ignored")
             return False
         self.recent[key] = now
         while len(self.recent) > 256:
             self.recent.popitem(last=False)
-        project = self._project(env.get("path") or "/command")
-        cmd = {"wake": "watch", "project": project, "text": text,
-               "source": "watch-shortcut", "ack": False,
+        if project is None:
+            project = self._project(env.get("path") or "/command")
+        cmd = {"wake": wake, "project": project, "text": text,
+               "source": source, "ack": ack,
                "received_at": env.get("received_at")}
+        if job_id:
+            cmd["job_id"] = job_id
         path = os.path.join(self.inbox, f"cmd-{time.time_ns()}.json")
         tmp = path + ".tmp"
         with open(tmp, "w") as f:
             json.dump(cmd, f)
         os.replace(tmp, path)
-        log("command", f"enqueued [{project}] {text[:90]!r}")
+        log("command", f"enqueued [{project}] {first_word(text)!r}…")
+        ops_event("command-enqueued", "ok", f"for {project}")
         return True
+
+
+class RingRoute:
+    """Stream Ring lane. The ring's phone app POSTs
+    {"text": ..., "interaction_id": ...} to the Lambda's /ring path once for
+    every hold-and-talk.
+
+    The ring has one gesture and one webhook URL, so the lane cannot come
+    from the address the way the Watch's does. The first word(s) of the
+    utterance pick it instead:
+
+      a journal word   -> the rest is a journal entry for omi-yeoman
+      a project word   -> the rest is a command for that omi-agent project
+      anything else    -> the whole utterance is a command for the default
+                          project
+
+    The words live in [ring] in the config, listed with whatever variants the
+    transcription produces. Only the start of the utterance is read, so a
+    lane word said later in a sentence never reroutes it.
+
+    Duplicates are keyed on interaction_id and the ids are kept on disk, so a
+    re-exec or an SQS redelivery cannot file twice. The identical-text window
+    is only the fallback for a payload that carries no id. The same ledger is
+    what a sweep of Sandbar's recent-interactions list would be compared
+    against to find deliveries that never arrived."""
+
+    _TOKEN = re.compile(r"\s*(\S+)")
+    _TRIM = " \t\r\n,.:;!?-\u2013\u2014"
+
+    def __init__(self, cfg, commands):
+        r = cfg.get("ring", {}) or {}
+        self.enabled = r.get("enabled", True)
+        self.commands = commands
+        self.ack = r.get("ack", False)
+        self.journal_words = self._phrases(r.get("journal_words", []))
+        self.project_words = {}
+        for proj, words in (r.get("project_words", {}) or {}).items():
+            if proj in commands.allowed:
+                self.project_words[proj] = self._phrases(words)
+            else:
+                log("ring", f"project {proj!r} is not in [command].projects, its words are ignored")
+        self.ledger_path = os.path.expanduser(
+            r.get("ledger", "~/omi/ring-ledger.json"))
+        self.ledger_cap = r.get("ledger_cap", 2000)
+        self.seen = OrderedDict()
+        try:
+            with open(self.ledger_path) as f:
+                self.seen = OrderedDict(json.load(f))
+        except (OSError, ValueError):
+            pass
+
+    @staticmethod
+    def _phrases(words):
+        out = [normalize(w).split() for w in words]
+        return sorted((p for p in out if p), key=len, reverse=True)
+
+    def _after(self, text, phrases):
+        """The utterance with a leading lane phrase removed, or None when it
+        does not start with one."""
+        for toks in phrases:
+            pos = 0
+            for want in toks:
+                m = self._TOKEN.match(text, pos)
+                if not m or normalize(m.group(1)) != want:
+                    break
+                pos = m.end()
+            else:
+                return text[pos:].lstrip(self._TRIM)
+        return None
+
+    def _remember(self, iid, now, lane):
+        self.seen[iid] = {"at": round(now, 3), "lane": lane}
+        while len(self.seen) > self.ledger_cap:
+            self.seen.popitem(last=False)
+        tmp = self.ledger_path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(self.seen, f)
+        os.replace(tmp, self.ledger_path)
+
+    def handle(self, env, payload, now):
+        """Returns the lane the utterance went to, or None when dropped."""
+        if not self.enabled or not isinstance(payload, dict):
+            return None
+        text = (payload.get("text") or "").strip()
+        iid = str(payload.get("interaction_id") or "").strip()
+        if not text:
+            log("ring", "empty utterance, dropped")
+            return None
+        if iid and iid in self.seen:
+            log("ring", f"interaction {iid} already handled, ignored")
+            return None
+        rest = self._after(text, self.journal_words)
+        if rest is not None:
+            lane = "journal"
+            safe = re.sub(r"[^A-Za-z0-9_-]", "", iid)[:80]
+            ok = self.commands.handle_journal(
+                env, {"text": rest}, now, source="stream-ring", label="ring",
+                cid=("ring-" + safe) if safe else None, dedup=not iid)
+        else:
+            lane, body = self.commands.default_project, text
+            for proj, phrases in self.project_words.items():
+                rest = self._after(text, phrases)
+                if rest is not None:
+                    lane, body = proj, rest
+                    break
+            ok = self.commands.handle(
+                env, {"text": body}, now, project=lane, source="stream-ring",
+                wake="ring", ack=self.ack, dedup=not iid)
+        if iid:
+            self._remember(iid, now, lane if ok else "dropped")
+        return lane if ok else None
 
 
 class JournalDetector:
@@ -1016,6 +1152,74 @@ def selftest():
             assert len(os.listdir(jd_dir)) == 1
             assert not cr2.handle_journal({"path": "/journal"}, {"text": ""}, 950.0)
 
+    # ── RingRoute (Stream Ring lane: first word picks the lane) ──
+    with tempfile.TemporaryDirectory() as rd:
+        os.makedirs(rd + "/agent"); os.makedirs(rd + "/journal")
+        rcfg = {"sinks": {"agent": {"inbox": rd + "/agent"}},
+                "journal": {"inbox": rd + "/journal"},
+                "command": {"dedup_seconds": 90},
+                "ring": {"ledger": rd + "/ledger.json",
+                         "journal_words": ["alpha", "alpha entry"],
+                         "project_words": {"host": ["bravo"],
+                                           "nonsense": ["zulu"]}}}
+        rr = RingRoute(rcfg, CommandRoute(rcfg))
+        renv = {"path": "/ring", "received_at": 1.0}
+        last = lambda d: json.load(open(os.path.join(
+            rd, d, sorted(os.listdir(os.path.join(rd, d)))[-1])))
+        count = lambda d: len(os.listdir(os.path.join(rd, d)))
+
+        # journal word -> omi-yeoman, word and its punctuation removed
+        assert rr.handle(renv, {"text": "Alpha. Today the ring arrived.",
+                                "interaction_id": "i-1"}, 10.0) == "journal"
+        job = last("journal")
+        assert job["conversation"]["source"] == "stream-ring"
+        assert job["conversation_id"] == "ring-i-1"
+        assert job["conversation"]["transcript_segments"][0]["text"] == \
+            "Today the ring arrived."
+        assert count("agent") == 0
+        # the longer phrase wins over its one-word prefix
+        assert rr.handle(renv, {"text": "alpha entry, second one",
+                                "interaction_id": "i-2"}, 11.0) == "journal"
+        assert last("journal")["conversation"]["transcript_segments"][0][
+            "text"] == "second one"
+        # project word -> that omi-agent project, word removed
+        assert rr.handle(renv, {"text": "Bravo, uptime",
+                                "interaction_id": "i-3"}, 12.0) == "host"
+        got = last("agent")
+        assert got["project"] == "host" and got["text"] == "uptime"
+        assert got["source"] == "stream-ring" and got["wake"] == "ring"
+        # anything else -> default project, whole utterance
+        assert rr.handle(renv, {"text": "what did I say about alpha",
+                                "interaction_id": "i-4"}, 13.0) == "secondbrain"
+        got = last("agent")
+        assert got["project"] == "secondbrain"
+        assert got["text"] == "what did I say about alpha"
+        # a project that [command] does not allow has no words
+        assert rr.handle(renv, {"text": "zulu uptime",
+                                "interaction_id": "i-5"}, 14.0) == "secondbrain"
+        # same interaction redelivered -> nothing new
+        nj, na = count("journal"), count("agent")
+        assert rr.handle(renv, {"text": "Bravo, uptime",
+                                "interaction_id": "i-3"}, 15.0) is None
+        assert (count("journal"), count("agent")) == (nj, na)
+        # same words, new interaction, seconds later -> a new command
+        assert rr.handle(renv, {"text": "Bravo, uptime",
+                                "interaction_id": "i-6"}, 16.0) == "host"
+        assert count("agent") == na + 1
+        # the ledger survives a restart
+        rr2 = RingRoute(rcfg, CommandRoute(rcfg))
+        assert rr2.handle(renv, {"text": "alpha again",
+                                 "interaction_id": "i-1"}, 17.0) is None
+        # a lane word with nothing after it files nothing, and is not retried
+        nj = count("journal")
+        assert rr2.handle(renv, {"text": "Alpha.",
+                                 "interaction_id": "i-7"}, 18.0) is None
+        assert count("journal") == nj and "i-7" in rr2.seen
+        # no id -> the identical-text window still applies
+        assert rr2.handle(renv, {"text": "check the backups"}, 20.0)
+        assert rr2.handle(renv, {"text": "check the backups"}, 20.5) is None
+        assert rr2.handle(renv, {"text": "  "}, 21.0) is None
+
     with tempfile.TemporaryDirectory() as td3:
         jcfg = {"journal": {"inbox": td3 + "/inbox", "ledger": td3 + "/ledger.json",
                             "pending": td3 + "/pending.json"}}
@@ -1076,6 +1280,7 @@ def main():
     screenpipe = Screenpipe(cfg.get("screenpipe", {}))
     journal = JournalDetector(cfg)
     commands = CommandRoute(cfg)
+    ring = RingRoute(cfg, commands)
     dedup = Dedup()
     log("start", f"omi-hub consuming {queue_url}")
 
@@ -1108,7 +1313,7 @@ def main():
                 log("intake", "unparseable envelope, spooled raw")
                 spool.append({"received_at": now, "raw": msg["Body"][:10000]})
                 continue
-            key = f'{env.get("session_id")}:{hash(env.get("body", ""))}'
+            key = f'{env.get("path", "")}:{env.get("session_id")}:{hash(env.get("body", ""))}'
             if dedup.seen(key):
                 continue
             try:
@@ -1128,11 +1333,32 @@ def main():
                     commands.handle_journal(env, payload, now)
                 except Exception as e:
                     log("journal", f"watch route error (skipped): {e!r}")
+                    ops_event("route", "fail", f"watch: {e!r}")
+            elif env.get("path", "").startswith("/ring"):
+                try:
+                    ring.handle(env, payload, now)
+                except Exception as e:
+                    log("ring", f"route error (skipped): {e!r}")
+                    ops_event("route", "fail", f"ring: {e!r}")
+            elif env.get("path", "").startswith("/muse"):
+                # Job API lane (Lambda POST /muse). The Lambda has already
+                # authenticated the caller and recorded the job; the job id
+                # rides along so omi-agent can post the reply back to it.
+                # No dedup on text: every job id must reach the agent.
+                try:
+                    if isinstance(payload, dict) and payload.get("job_id"):
+                        commands.handle(env, payload, now, project="muse",
+                                        source="muse", wake="muse", ack=False,
+                                        dedup=False,
+                                        job_id=payload["job_id"])
+                except Exception as e:
+                    log("muse", f"route error (skipped): {e!r}")
             elif env.get("path", "").startswith("/command"):
                 try:
                     commands.handle(env, payload, now)
                 except Exception as e:
                     log("command", f"route error (skipped): {e!r}")
+                    ops_event("route", "fail", f"command: {e!r}")
             elif env.get("path", "").startswith("/memory"):
                 try:
                     journal.consider(env, payload)
@@ -1148,6 +1374,7 @@ def main():
             journal.sweep(time.time())
         except Exception as e:
             log("journal", f"poll/sweep error (skipped): {e!r}")
+            ops_event("poll", "fail", f"{e!r}")
 
 
 if __name__ == "__main__":

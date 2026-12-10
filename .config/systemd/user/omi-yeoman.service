@@ -1,0 +1,13 @@
+[Unit]
+Description=omi-yeoman - Captain's Log journal ingestion into secondbrain
+Documentation=file:///home/brandon/Dropbox/secondbrain/CLAUDE.md
+
+[Service]
+Type=simple
+Environment=PATH=/home/brandon/.local/bin:/home/brandon/.npm-packages/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/uv run --script /home/brandon/scripts/omi-yeoman
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

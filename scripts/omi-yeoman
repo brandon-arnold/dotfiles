@@ -1,0 +1,578 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["claude-agent-sdk"]
+# ///
+# omi-yeoman — the Captain's Log filing clerk.
+#
+# Consumes journal jobs that omi-hub's JournalDetector drops into
+# ~/omi/journal-inbox/ (one per finalized Omi conversation containing the
+# "Captain's log" cue), and for each runs a FRESH Claude Agent SDK session
+# whose project is the secondbrain vault. The agent distills the entry,
+# writes a dated journal note to ~/Dropbox/Journal/, reconciles any durable
+# knowledge into the vault per the vault's own CLAUDE.md contract, and
+# routes TODOs to org-mode. The daemon (not the agent) brackets every job
+# with sb-snapshot, reports to Brandon's glasses over the Hermes WhatsApp
+# bridge, and posts the reflected entry back into Omi (loop-closer).
+#
+# Fresh-session-per-entry is deliberate: the vault is the continuity between
+# entries, so each job pays only ~3k tokens of contract/index plus the entry.
+#
+# Naval yeoman: the ship's records clerk — takes the captain's log and files
+# it into the ship's papers.
+#
+# Config: [yeoman] section of ~/.config/omi-hub/config.toml
+#         (whatsapp settings fall back to [agent.whatsapp])
+# Vault contract: ~/Dropbox/secondbrain/CLAUDE.md  (injected at session start)
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import tomllib
+import unicodedata
+import urllib.request
+from pathlib import Path
+
+CONFIG_PATH = Path("~/.config/omi-hub/config.toml").expanduser()
+VAULT = Path("~/Dropbox/secondbrain").expanduser()
+VAULT_CONTRACT = VAULT / "CLAUDE.md"
+OMI_API = "https://api.omi.me/v1/dev"
+OMI_KEY_FILE = Path("~/.bna-private/omi-dev-key").expanduser()
+
+GOOGLE_NOTE = """
+
+GOOGLE. You can read Brandon's Gmail, Google Calendar and Google Drive with
+the mcp__claude_ai_* tools. Search first, then read only what the question
+needs. You may create or update Gmail DRAFTS, and create, change or delete
+events on his own calendars. You cannot send, reply to, forward or trash
+mail, and must not look for another route to do so: if he asks for something
+to be sent, draft it and say it is waiting in Drafts. Never add, invite or
+notify guests on a calendar event.
+"""
+
+
+def google_access(config_path) -> tuple[list, list, list, str]:
+    """(allowed tools, denied tools, setting sources, prompt note) from the
+    [google] section of the omi-hub config.
+
+    The claude.ai connectors only exist in a session that loads the "local"
+    settings source; with no source at all the tools are absent, not merely
+    denied (tested on goatbox-lab 2026-12-01). "local" also loads
+    <cwd>/.claude/settings.local.json, whose allow rules then apply here
+    too, so the denied list names what must stay off whatever that file
+    comes to allow."""
+    try:
+        with open(config_path, "rb") as f:
+            g = tomllib.load(f).get("google", {}) or {}
+    except OSError:
+        g = {}
+    if not g.get("enabled", False):
+        return [], [], [], ""
+    return (list(g.get("allowed_tools", [])), list(g.get("denied_tools", [])),
+            ["local"], GOOGLE_NOTE)
+
+
+YEOMAN_APPEND = """\
+You are omi-yeoman, the journal-ingestion agent for Brandon's knowledge vault
+at ~/Dropbox/secondbrain. A finalized "Captain's log" journal entry from his
+Omi pendant is handed to you as a transcript. Your job, per entry:
+
+1. DISTILL. Reconstruct the entry as clean prose in Brandon's voice. The
+   transcript may contain other speakers and television bleed — speaker
+   labels and is_user are ADVISORY (diarization is unreliable); use content
+   judgment to keep only Brandon's journal narration. Strip the cue phrases
+   ("Captain's log", "End log") from the prose.
+2. JOURNAL NOTE. Write the dated record to
+   ~/Dropbox/Journal/<YYYY>/<YYYY-MM-DD>_<short-slug>.md  (mkdir -p the year
+   dir). Frontmatter: date, omi_conversation_id, source, title, tags (3-6
+   kebab-case topics), duration_min. source is "pendant" for a Captain's log
+   from the Omi pendant, "watch" for an Apple Watch dictation and "ring" for
+   a Stream Ring dictation; the prompt
+   tells you which. ("typed" is reserved for entries Brandon types himself;
+   you never write those.) Body: "## Entry" (the cleaned prose), "## Reflection"
+   (2-5 sentences: themes, connections to his ongoing work, anything he seemed
+   to be working out), "## Filing report" (exactly what you changed elsewhere
+   and why — or why nothing needed changing).
+3. VAULT. Route the entry's DISTILLED DURABLE KNOWLEDGE into the vault per
+   the contract below: sb-since, then _INDEX.md, then only the 1-3 pertinent
+   files. Reconcile in place — update existing files, don't append new ones
+   unless the subject is genuinely new. Check the three staleness shapes
+   against what the entry asserts. MOST ENTRIES FILE NOTHING — that is
+   correct behavior, not failure. Raw or near-raw journal text NEVER enters
+   the vault; 05_inbox/ is not a target; ~/Dropbox/Omi\\ Logs is a read-only
+   mirror — never write there.
+4. TODOS. If the entry contains genuine action items, first read
+   ~/Dropbox/Documents/EmacsOrg/.claude-memory/org-writing-guide.md, then file
+   them in the appropriate org file under ~/Dropbox/Documents/EmacsOrg/agenda/.
+   TODOs never enter the vault.
+
+Rules of engagement:
+- Do NOT run sb-snapshot or any git command — the daemon brackets your work
+  with snapshots itself.
+- If you add, remove, or rename a VAULT file, regenerate _INDEX.md per its
+  own instructions. The journal note is outside the vault and never indexed.
+- Be frugal: the index-first retrieval discipline is the operating principle,
+  not a suggestion. Do not scan the vault.
+- You run unattended. Exercise judgment and act; report afterward.
+
+YOUR FINAL MESSAGE is machine-parsed. It must contain exactly these three
+lines and nothing else:
+GLASSES: <what substantively changed. Read aloud to Brandon on his glasses.
+270 chars is a HARD CEILING, NOT A TARGET — say it in as few words as the
+news warrants and stop. "Keyboards file updated: 21XX arrived" is a complete
+report; so is "Journal filed, nothing else changed." Name what changed, not
+how you decided, not what you read, not what you considered and rejected.
+No preamble, no file paths, plain ASCII, no newlines.>
+SNAPSHOT: <one line describing vault changes for the git commit message, or
+the word none if the vault was untouched>
+JOURNAL: <absolute path of the journal note you wrote>
+
+=== THE VAULT CONTRACT (~/Dropbox/secondbrain/CLAUDE.md) follows ===
+"""
+
+
+def capabilities_text() -> str:
+    """The capability table and its rules, read fresh each time a session starts."""
+    f = Path("~/Dropbox/secondbrain/_skill-capabilities.md").expanduser()
+    return ("\n\n=== CAPABILITIES (~/Dropbox/secondbrain/_skill-capabilities.md) follows: which machine can do what, and the rules before saying no ===\n" + f.read_text()) if f.exists() else ""
+
+
+def log(stage: str, msg: str) -> None:
+    print(f"[{stage}] {msg}", flush=True)
+
+
+def first_word(s) -> str:
+    """Only the first word of something said goes into a log line: the journal
+    is shipped to Axiom, and what was said stays on this machine."""
+    w = (s or "").split()
+    return w[0] if w else ""
+
+
+def ops_event(job: str, result: str, detail: str = "") -> None:
+    """One event to Axiom (bna-ops-events) through ~/scripts/ops-emit. Fire and
+    forget: never blocks or fails the caller. Keep detail free of what was said."""
+    try:
+        subprocess.Popen([os.path.expanduser("~/scripts/ops-emit"), "omi-yeoman", job, result, detail[:300]],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+
+
+# ── glasses-safe WhatsApp delivery (same discipline as omi-agent) ─────────
+
+def _speakable(text: str) -> str:
+    text = re.sub(r"[`*_#>\[\]]+", "", text)
+    text = text.replace("’", "'").replace("‘", "'")
+    text = text.replace("“", '"').replace("”", '"')
+    text = text.replace("—", " - ").replace("–", "-")
+    text = unicodedata.normalize("NFKD", text)
+    text = text.encode("ascii", "ignore").decode("ascii")
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _chunks(text: str, limit: int, max_msgs: int) -> list[str]:
+    out: list[str] = []
+    while text and len(out) < max_msgs:
+        if len(text) <= limit:
+            out.append(text)
+            text = ""
+            break
+        cut = text.rfind(" ", 0, limit + 1)
+        if cut <= limit // 2:
+            cut = limit
+        out.append(text[:cut].strip())
+        text = text[cut:].strip()
+    if text and len(out) == max_msgs:
+        if len(out[-1]) > limit - 3:
+            out[-1] = out[-1][: limit - 3].rstrip()
+        out[-1] += "..."
+    return [c for c in out if c]
+
+
+class Yeoman:
+    def __init__(self, cfg: dict, whatsapp: dict):
+        self.cfg = cfg
+        self.whatsapp_cfg = whatsapp
+        self.inbox = Path(cfg.get("inbox", "~/omi/journal-inbox")).expanduser()
+        self.inbox.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.done = self.inbox / "done"
+        self.failed = self.inbox / "failed"
+        self.done.mkdir(mode=0o700, exist_ok=True)
+        self.failed.mkdir(mode=0o700, exist_ok=True)
+        self.record_path = Path(
+            cfg.get("record", "~/omi/yeoman.jsonl")).expanduser()
+        self.journal_root = Path(
+            cfg.get("journal_root", "~/Dropbox/Journal")).expanduser()
+
+    # ── Omi Dev API ────────────────────────────────────────────────────
+
+    @staticmethod
+    def _omi_key() -> str:
+        return OMI_KEY_FILE.read_text().strip()
+
+    def _api_get(self, path: str) -> dict | list:
+        req = urllib.request.Request(
+            OMI_API + path,
+            headers={"Authorization": f"Bearer {self._omi_key()}"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.load(r)
+
+    def fetch_conversation(self, cid: str) -> dict | None:
+        """By-id first; fall back to scanning the recent list."""
+        try:
+            c = self._api_get(f"/user/conversations/{cid}?include_transcript=true")
+            if isinstance(c, dict) and c.get("id") == cid:
+                return c
+        except Exception as e:
+            log("api", f"by-id fetch failed ({e}); falling back to list scan")
+        try:
+            convs = self._api_get(
+                "/user/conversations?limit=25&include_transcript=true")
+            for c in convs:
+                if c.get("id") == cid:
+                    return c
+        except Exception as e:
+            log("api", f"list fetch failed: {e}")
+        return None
+
+    def post_reflection(self, journal_path: str, conv: dict) -> None:
+        """Loop-closer: put the reflected entry back into Omi through the
+        front door, so the app shows it beside the raw conversation. The
+        local Omi Logs mirror then receives it via omi-export — nothing
+        writes to the mirror locally."""
+        try:
+            body_text = Path(journal_path).read_text()
+            body_text = re.sub(r"\A---.*?---\s*", "", body_text, flags=re.S)
+            payload = {"text": f"[omi-yeoman reflected entry]\n\n{body_text}"[:99000],
+                       "source": "other_text",
+                       "language": conv.get("language") or "en"}
+            if conv.get("started_at"):
+                payload["started_at"] = conv["started_at"]
+            req = urllib.request.Request(
+                OMI_API + "/user/conversations",
+                data=json.dumps(payload).encode(),
+                method="POST",
+                headers={"Authorization": f"Bearer {self._omi_key()}",
+                         "Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                r.read()
+            log("loopback", "reflected entry posted into Omi")
+        except Exception as e:            # best-effort, never fails the job
+            log("loopback", f"post failed (non-fatal): {e}")
+
+    # ── cue verification for refetched conversations ───────────────────
+
+    @staticmethod
+    def _normalize(text: str) -> str:
+        text = re.sub(r"[^a-z0-9' ]+", " ", text.lower())
+        return re.sub(r"\s+", " ", text).strip()
+
+    def has_cue(self, conv: dict) -> bool:
+        segs = conv.get("transcript_segments") or []
+        ntext = self._normalize(" ".join(s.get("text", "") for s in segs))
+        # Loop guard (same as the hub's): never ingest our own reflections.
+        if "omi yeoman reflected entry" in ntext:
+            return False
+        if any(p in ntext for p in
+               ("captain's log", "captains log", "captain s log",
+                "captain slog", "captain log", "captain's blog")):
+            return True
+        return bool(re.search(r"\bcaptains?\b \w+ ?\blogs?\b", ntext))
+
+    # ── snapshots ──────────────────────────────────────────────────────
+
+    @staticmethod
+    def snapshot(msg: str) -> None:
+        r = subprocess.run(["sb-snapshot", msg], capture_output=True,
+                           text=True, timeout=120)
+        out = (r.stdout + r.stderr).strip()
+        log("snapshot", out[:200] if out else f"rc={r.returncode}")
+
+    # ── the agent session ──────────────────────────────────────────────
+
+    def _render_entry(self, conv: dict) -> str:
+        st = conv.get("structured") or {}
+        lines = []
+        for s in conv.get("transcript_segments") or []:
+            who = s.get("speaker_name") or s.get("speaker") or "?"
+            flag = "USER" if s.get("is_user") else "other"
+            lines.append(f"[{who}|{flag}] {s.get('text', '')}")
+        started = conv.get("started_at") or conv.get("created_at") or ""
+        finished = conv.get("finished_at") or ""
+        if conv.get("source") == "stream-ring":
+            # Held the ring's pad and spoke: one speaker, close microphone.
+            # omi-hub has already removed the word that chose the journal lane.
+            return (
+                "A journal entry Brandon dictated into his Stream Ring. "
+                "Ingest it now.\n\n"
+                f"entry_id: {conv.get('id')}\nsource: ring\n"
+                f"dictated_at: {started}\n\n"
+                "This is the ring's transcription of Brandon speaking "
+                "directly while holding its touchpad — a single speaker, "
+                "nobody else in the audio, and no cue phrase to strip. "
+                "Expect mangled proper nouns; interpret generously and "
+                "correct obvious mis-transcriptions where the meaning is "
+                "clear from context.\n\nEntry:\n"
+                + " ".join(s.get("text", "") for s in
+                           conv.get("transcript_segments") or [])
+                + "\n\nRemember: finish with exactly the "
+                  "GLASSES:/SNAPSHOT:/JOURNAL: lines."
+            )
+        if conv.get("source") == "watch-shortcut":
+            # Dictated deliberately from the Apple Watch: one speaker, no
+            # ambient bleed, no cue phrases. Only the ASR needs forgiving.
+            return (
+                "A journal entry Brandon dictated from his Apple Watch. "
+                "Ingest it now.\n\n"
+                f"entry_id: {conv.get('id')}\nsource: watch\n"
+                f"dictated_at: {started}\n\n"
+                "This is Apple dictation of Brandon speaking directly — a "
+                "single speaker, nobody else in the audio, and no cue phrase "
+                "to strip. Expect missing punctuation and mangled proper "
+                "nouns (it renders 'Banto' as 'Batu'); interpret generously "
+                "and correct obvious mis-transcriptions where the meaning is "
+                "clear from context.\n\nEntry:\n"
+                + " ".join(s.get("text", "") for s in
+                           conv.get("transcript_segments") or [])
+                + "\n\nRemember: finish with exactly the "
+                  "GLASSES:/SNAPSHOT:/JOURNAL: lines."
+            )
+        return (
+            f"A Captain's Log entry has finalized. Ingest it now.\n\n"
+            f"conversation_id: {conv.get('id')}\nsource: pendant\n"
+            f"started: {started}\nfinished: {finished}\n"
+            f"omi_title: {st.get('title')!r}\n"
+            f"omi_overview: {st.get('overview')!r}\n"
+            f"omi_action_items: {st.get('action_items') or []}\n\n"
+            f"Transcript (speaker labels are advisory):\n"
+            + "\n".join(lines)
+            + "\n\nRemember: finish with exactly the GLASSES:/SNAPSHOT:/JOURNAL: lines."
+        )
+
+    async def run_agent(self, conv: dict) -> tuple[str, dict]:
+        from claude_agent_sdk import (
+            AssistantMessage, ClaudeAgentOptions, ClaudeSDKClient,
+            ResultMessage, TextBlock)
+
+        contract = VAULT_CONTRACT.read_text() + capabilities_text()
+        g_allow, g_deny, g_sources, g_note = google_access(CONFIG_PATH)
+        options = ClaudeAgentOptions(
+            cwd=str(VAULT),
+            system_prompt={"type": "preset", "preset": "claude_code",
+                           "append": YEOMAN_APPEND + contract + g_note},
+            permission_mode=self.cfg.get("permission_mode", "dontAsk"),
+            allowed_tools=self.cfg.get(
+                "allowed_tools",
+                ["Read", "Grep", "Glob", "Bash", "Write", "Edit"]) + g_allow,
+            disallowed_tools=self.cfg.get("disallowed_tools", []) + g_deny,
+            setting_sources=g_sources,
+            max_turns=self.cfg.get("max_turns", 40),
+            max_budget_usd=self.cfg.get("max_budget_usd", 2.0),
+            # SDK default is 1 MiB per JSON message on the CLI stream; a Read
+            # of any scanned PDF overflows it and kills the whole session.
+            max_buffer_size=self.cfg.get("max_buffer_bytes", 64 * 1024 * 1024),
+        )
+        reply, meta = "", {"outcome": "success", "cost_usd": None}
+        client = ClaudeSDKClient(options=options)
+        await client.connect()
+        try:
+            await client.query(self._render_entry(conv))
+            # Drive through to ResultMessage; never early-return mid-stream.
+            async for msg in client.receive_response():
+                if isinstance(msg, AssistantMessage):
+                    parts = [b.text for b in msg.content
+                             if isinstance(b, TextBlock)]
+                    if parts:
+                        reply = "\n".join(parts)
+                elif isinstance(msg, ResultMessage):
+                    subtype = getattr(msg, "subtype", "success")
+                    if subtype != "success":
+                        meta["outcome"] = subtype
+                    meta["cost_usd"] = getattr(msg, "total_cost_usd", None)
+        finally:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+        return reply, meta
+
+    @staticmethod
+    def parse_report(reply: str) -> dict:
+        rep = {"glasses": "", "snapshot": "none", "journal": ""}
+        for line in reply.splitlines():
+            s = line.strip()
+            low = s.lower()
+            if low.startswith("glasses:"):
+                rep["glasses"] = s[len("glasses:"):].strip()
+            elif low.startswith("snapshot:"):
+                rep["snapshot"] = s[len("snapshot:"):].strip()
+            elif low.startswith("journal:"):
+                rep["journal"] = s[len("journal:"):].strip()
+        if not rep["glasses"]:
+            rep["glasses"] = _speakable(reply)[:270] or "log processed"
+        return rep
+
+    # ── WhatsApp ───────────────────────────────────────────────────────
+
+    def send_whatsapp(self, text: str, max_messages: int | None = None) -> None:
+        w = self.whatsapp_cfg
+        if not w.get("enabled"):
+            log("whatsapp", f"disabled; would say: {first_word(text)}…")
+            return
+        chat_id, url = w.get("chat_id"), w.get("url")
+        if not (chat_id and url):
+            log("whatsapp", "chat_id/url unset; skipped")
+            return
+        msgs = _chunks(_speakable(text), w.get("max_chars", 145),
+                       max_messages or w.get("max_messages", 2))
+        for i, m in enumerate(msgs):
+            body = json.dumps({"chatId": chat_id, "message": m}).encode()
+            req = urllib.request.Request(
+                url, data=body, method="POST",
+                headers={"content-type": "application/json"})
+            try:
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    ok = json.loads(r.read()).get("success")
+                log("whatsapp", f"sent {i + 1}/{len(msgs)} ({len(m)} chars) ok={ok}")
+            except Exception as e:
+                log("whatsapp", f"send failed: {e}")
+                return
+            if i + 1 < len(msgs):
+                time.sleep(1.0)
+
+    # ── job lifecycle ──────────────────────────────────────────────────
+
+    async def handle(self, job: dict) -> dict:
+        cid = job.get("conversation_id", "?")
+        t0 = time.time()
+        conv = job.get("conversation")
+        if not conv or job.get("refetch"):
+            conv = self.fetch_conversation(cid)
+            if conv is None:
+                raise RuntimeError(f"conversation {cid} unfetchable")
+            if not self.has_cue(conv):
+                log("intake", f"{cid}: refetched, no cue — dropping")
+                return {"conversation_id": cid, "outcome": "no-cue"}
+
+        self.journal_root.mkdir(parents=True, exist_ok=True)
+        self.snapshot("snapshot: pre-ingest checkpoint (omi-yeoman)")
+        wall = self.cfg.get("wall_timeout_seconds", 1800)
+        reply, meta = await asyncio.wait_for(self.run_agent(conv), timeout=wall)
+        rep = self.parse_report(reply)
+
+        if rep["snapshot"].lower() not in ("", "none"):
+            self.snapshot(f"claude: omi-yeoman — {rep['snapshot']}")
+        else:
+            # Catch anything the agent changed but under-reported.
+            self.snapshot("claude: omi-yeoman ingest (agent reported no vault change)")
+
+        self.send_whatsapp(rep["glasses"])
+        if rep["journal"] and Path(rep["journal"]).is_file():
+            self.post_reflection(rep["journal"], conv)
+        else:
+            log("journal", f"agent reported no journal file ({rep['journal']!r})")
+
+        record = {"ts": round(time.time(), 3), "conversation_id": cid,
+                  "outcome": meta["outcome"], "cost_usd": meta["cost_usd"],
+                  "duration_s": round(time.time() - t0, 1),
+                  "journal": rep["journal"], "snapshot": rep["snapshot"],
+                  "glasses": rep["glasses"]}
+        with open(self.record_path, "a") as f:
+            f.write(json.dumps(record, separators=(",", ":")) + "\n")
+        log("done", f"{cid} [{meta['outcome']} {record['duration_s']}s "
+                    f"${meta['cost_usd']}] {first_word(rep['glasses'])}…")
+        ops_event("entry", "ok" if meta["outcome"] == "success" else "fail", f"{cid} {meta['outcome']} {record['duration_s']}s ${meta['cost_usd']}")
+        return record
+
+    def _maybe_reload(self) -> None:
+        """Re-exec when this file changes. The unit is root-owned, so a
+        code change would otherwise need sudo to take effect. Only called
+        while idle, so a running ingest is never interrupted."""
+        try:
+            if os.path.getmtime(self._src) != self._src_mtime:
+                log("reload", "source changed — re-exec")
+                sys.stdout.flush()
+                os.execv(sys.executable, [sys.executable, self._src] + sys.argv[1:])
+        except OSError:
+            pass
+
+    async def run(self, once: bool = False) -> None:
+        log("start", f"omi-yeoman watching {self.inbox}")
+        self._src = os.path.abspath(__file__)
+        self._src_mtime = os.path.getmtime(self._src)
+        while True:
+            pending = sorted(self.inbox.glob("job-*.json"))
+            for path in pending:
+                try:
+                    job = json.loads(path.read_text())
+                except json.JSONDecodeError:
+                    log("intake", f"unparseable {path.name} → failed/")
+                    path.rename(self.failed / path.name)
+                    continue
+                log("intake", f"{path.name}")
+                try:
+                    await self.handle(job)
+                    path.rename(self.done / path.name)
+                except Exception as e:
+                    log("error", f"{path.name}: {e!r} → failed/")
+                    ops_event("entry", "fail", f"{path.name}: {e!r}")
+                    path.rename(self.failed / path.name)
+                    self.send_whatsapp(
+                        "Captains log filing failed; job saved for retry. "
+                        "Check journalctl -u omi-yeoman.", max_messages=1)
+            if once:
+                return
+            if not pending:
+                self._maybe_reload()
+            await asyncio.sleep(5)
+
+
+def selftest() -> None:
+    y = Yeoman({}, {})
+    # cue verification on refetched conversations
+    mk = lambda t: {"transcript_segments": [{"text": t}]}
+    assert y.has_cue(mk("well. Captain's log. hello"))
+    assert y.has_cue(mk("captain slog stardate whatever"))
+    assert y.has_cue(mk("captains uh log begin"))          # regex bridge word
+    assert not y.has_cue(mk("their friend logs in some other time"))
+    assert not y.has_cue(mk("we log everything the captains said no"))
+    # report parsing
+    rep = Yeoman.parse_report(
+        "GLASSES: keyboards file updated: 21XX arrived; 1 TODO filed\n"
+        "SNAPSHOT: keyboards/incoming: Canon Keys 21XX arrived\n"
+        "JOURNAL: /home/brandon/Dropbox/Journal/2026/2026-08-15_test.md")
+    assert rep["glasses"].startswith("keyboards file")
+    assert rep["snapshot"].startswith("keyboards/")
+    assert rep["journal"].endswith("_test.md")
+    # missing GLASSES line falls back to the whole (speakable) reply
+    rep2 = Yeoman.parse_report("I did things.\nSNAPSHOT: none\nJOURNAL: /x")
+    assert rep2["glasses"] and rep2["journal"] == "/x" and rep2["snapshot"] == "none"
+    # chunking respects glasses limits
+    msgs = _chunks("word " * 100, 145, 2)
+    assert len(msgs) == 2 and all(len(m) <= 145 for m in msgs)
+    assert msgs[-1].endswith("...")
+    print("selftest OK")
+
+
+def main() -> None:
+    cfg, whatsapp = {}, {}
+    if CONFIG_PATH.exists():
+        with open(CONFIG_PATH, "rb") as f:
+            full = tomllib.load(f)
+        cfg = full.get("yeoman", {})
+        whatsapp = cfg.get("whatsapp") or full.get("agent", {}).get("whatsapp", {})
+    if "--selftest" in sys.argv:
+        selftest()
+        return
+    once = "--once" in sys.argv
+    asyncio.run(Yeoman(cfg, whatsapp).run(once=once))
+
+
+if __name__ == "__main__":
+    main()

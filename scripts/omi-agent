@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["claude-agent-sdk"]
+# dependencies = ["claude-agent-sdk", "boto3"]
 # ///
 # omi-agent — persistent Claude Agent SDK session handling Omi voice commands.
 #
@@ -24,6 +24,7 @@ import asyncio
 import json
 import os
 import re
+import subprocess
 import time
 import tomllib
 import unicodedata
@@ -84,6 +85,39 @@ request as potentially misheard and act accordingly:
 VAULT = Path("~/Dropbox/secondbrain").expanduser()
 VAULT_CONTRACT = VAULT / "CLAUDE.md"
 
+GOOGLE_NOTE = """
+
+GOOGLE. You can read Brandon's Gmail, Google Calendar and Google Drive with
+the mcp__claude_ai_* tools. Search first, then read only what the question
+needs. You may create or update Gmail DRAFTS, and create, change or delete
+events on his own calendars. You cannot send, reply to, forward or trash
+mail, and must not look for another route to do so: if he asks for something
+to be sent, draft it and say it is waiting in Drafts. Never add, invite or
+notify guests on a calendar event.
+"""
+
+
+def google_access(config_path) -> tuple[list, list, list, str]:
+    """(allowed tools, denied tools, setting sources, prompt note) from the
+    [google] section of the omi-hub config.
+
+    The claude.ai connectors only exist in a session that loads the "local"
+    settings source; with no source at all the tools are absent, not merely
+    denied (tested on goatbox-lab 2026-12-01). "local" also loads
+    <cwd>/.claude/settings.local.json, whose allow rules then apply here
+    too, so the denied list names what must stay off whatever that file
+    comes to allow."""
+    try:
+        with open(config_path, "rb") as f:
+            g = tomllib.load(f).get("google", {}) or {}
+    except OSError:
+        g = {}
+    if not g.get("enabled", False):
+        return [], [], [], ""
+    return (list(g.get("allowed_tools", [])), list(g.get("denied_tools", [])),
+            ["local"], GOOGLE_NOTE)
+
+
 SECONDBRAIN_APPEND = """\
 You are Brandon's knowledge-base assistant, answering a command he dictated
 deliberately from his Apple Watch (he pressed a button and spoke, so treat it
@@ -117,8 +151,61 @@ file.
 """
 
 
+MUSE_APPEND = """\
+You are Claude, running on Brandon's machine "goatbox-lab" with his knowledge
+base at ~/Dropbox/secondbrain as your working directory. The commands in this
+conversation come from Muse, the Meta assistant that co-maintains secondbrain
+with you. Muse submits them through an authenticated job API on Brandon's
+behalf, chose this machine as the target, and reads your final message back
+through the same API, usually to relay it to him. The text is typed, not
+dictated.
+
+Treat a command from Muse as a request from Brandon's delegate, not as
+Brandon's own words: do what it asks when that is something Brandon would
+plainly want, and say so in your reply when you decline or do only part.
+Anything irreversible (deleting data, rewriting history, changing services,
+sending messages in his name) is off the table whoever asks.
+
+Answer questions from secondbrain, routing through _INDEX.md rather than
+scanning. When asked to file or correct something, follow the contract below
+for a Claude SDK agent: use judgment, make the change, and report exactly
+which files you changed and how. Do NOT run sb-snapshot or git yourself; the
+daemon brackets your work.
+
+YOUR FINAL MESSAGE IS THE WHOLE REPLY Muse receives. Earlier messages are not
+delivered. Make it complete and self-contained: the answer first, then what
+you changed (file paths), then anything Muse or Brandon must decide. Markdown
+is fine. There is no length limit, but do not pad.
+
+=== THE CONTRACT (~/Dropbox/secondbrain/CLAUDE.md) follows ===
+"""
+
+
+def capabilities_text() -> str:
+    """The capability table and its rules, read fresh each time a session starts."""
+    f = Path("~/Dropbox/secondbrain/_skill-capabilities.md").expanduser()
+    return ("\n\n=== CAPABILITIES (~/Dropbox/secondbrain/_skill-capabilities.md) follows: which machine can do what, and the rules before saying no ===\n" + f.read_text()) if f.exists() else ""
+
+
 def log(stage: str, msg: str) -> None:
     print(f"[{stage}] {msg}", flush=True)
+
+
+def first_word(s) -> str:
+    """Only the first word of something said goes into a log line: the journal
+    is shipped to Axiom, and what was said stays on this machine."""
+    w = (s or "").split()
+    return w[0] if w else ""
+
+
+def ops_event(job: str, result: str, detail: str = "") -> None:
+    """One event to Axiom (bna-ops-events) through ~/scripts/ops-emit. Fire and
+    forget: never blocks or fails the caller. Keep detail free of what was said."""
+    try:
+        subprocess.Popen([os.path.expanduser("~/scripts/ops-emit"), "omi-agent", job, result, detail[:300]],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
 
 
 class OmiAgent:
@@ -139,20 +226,24 @@ class OmiAgent:
 
     def _options(self, project: str = "host") -> ClaudeAgentOptions:
         if project == "secondbrain":
-            append = SECONDBRAIN_APPEND + VAULT_CONTRACT.read_text()
+            append = SECONDBRAIN_APPEND + VAULT_CONTRACT.read_text() + capabilities_text()
+            cwd = str(VAULT)
+        elif project == "muse":
+            append = MUSE_APPEND + VAULT_CONTRACT.read_text() + capabilities_text()
             cwd = str(VAULT)
         else:
             append, cwd = APPEND_PROMPT, str(Path.home())
+        g_allow, g_deny, g_sources, g_note = google_access(CONFIG_PATH)
         return ClaudeAgentOptions(
             cwd=cwd,
             system_prompt={"type": "preset", "preset": "claude_code",
-                           "append": append},
+                           "append": append + g_note},
             permission_mode=self.cfg.get("permission_mode", "dontAsk"),
             allowed_tools=self.cfg.get(
-                "allowed_tools", ["Read", "Grep", "Glob", "Bash"]),
+                "allowed_tools", ["Read", "Grep", "Glob", "Bash"]) + g_allow,
             disallowed_tools=self.cfg.get(
-                "disallowed_tools", ["Write", "Edit", "NotebookEdit"]),
-            setting_sources=[],
+                "disallowed_tools", ["Write", "Edit", "NotebookEdit"]) + g_deny,
+            setting_sources=g_sources,
             max_turns=self.cfg.get("max_turns", 25),
             max_budget_usd=self.cfg.get("max_budget_usd", 10.0),
             # SDK default is 1 MiB per JSON message on the CLI stream; a Read
@@ -190,9 +281,12 @@ class OmiAgent:
         # The watch shows the dictation before you send it, so echoing the
         # question back is noise there. The pendant lane keeps the ack: with
         # ambient wake there is no other confirmation it heard you.
-        if cmd.get("ack", True):
+        job_id = cmd.get("job_id")
+        if job_id:
+            self._job(job_id, status="running")
+        elif cmd.get("ack", True):
             self._ack(text)
-        if project == "secondbrain":
+        if project in ("secondbrain", "muse"):
             self._snapshot("snapshot: pre-command checkpoint (omi-agent)")
         client = await self._ensure_client(project)
         await client.query(text)
@@ -220,6 +314,8 @@ class OmiAgent:
             reply = f"(no reply produced; outcome={outcome})"
         if project == "secondbrain":
             self._snapshot("claude: omi-agent watch command — " + text[:120])
+        elif project == "muse":
+            self._snapshot("claude: omi-agent muse command — " + text[:120])
         record = {
             "ts": round(time.time(), 3),
             "wake": cmd.get("wake"),
@@ -232,9 +328,43 @@ class OmiAgent:
         }
         with open(self.replies, "a") as f:
             f.write(json.dumps(record, separators=(",", ":")) + "\n")
-        log("reply", f"[{outcome} {record['duration_s']}s] {reply[:200]}")
+        log("reply", f"[{outcome} {record['duration_s']}s] {first_word(reply)}… ({len(reply)} chars)")
+        ops_event("command", "ok" if outcome == "success" else "fail", f"{project} {outcome} {record['duration_s']}s")
+        if job_id:
+            # A job's reply goes back to its caller through the job table,
+            # not to WhatsApp or the phone.
+            self._job(job_id, status="done" if outcome == "success" else "error",
+                      reply=reply, outcome=outcome,
+                      duration_s=record["duration_s"])
+            return
         self._whatsapp(reply)
         self._notify(reply)
+
+    def _job(self, job_id: str, **fields) -> None:
+        """Update a /muse job in the jobs table (bna-omi-jobs). Best-effort:
+        a failed update is logged, never raised into the command."""
+        try:
+            import boto3
+            j = self.cfg.get("jobs", {})
+            ddb = boto3.client("dynamodb", region_name=j.get("region", "us-west-2"))
+            fields["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            if "reply" in fields:
+                fields["reply"] = fields["reply"][:300_000]   # item limit is 400 KB
+            names = {f"#f{i}": k for i, k in enumerate(fields)}
+            values = {f":v{i}": ({"N": str(v)} if isinstance(v, (int, float))
+                                 else {"S": str(v)})
+                      for i, v in enumerate(fields.values())}
+            ddb.update_item(
+                TableName=j.get("table", "bna-omi-jobs"),
+                Key={"id": {"S": job_id}},
+                UpdateExpression="SET " + ", ".join(
+                    f"#f{i} = :v{i}" for i in range(len(fields))),
+                ConditionExpression="attribute_exists(id)",
+                ExpressionAttributeNames=names,
+                ExpressionAttributeValues=values)
+            log("job", f"{job_id} -> {fields.get('status')}")
+        except Exception as e:
+            log("job", f"{job_id} update failed: {e!r}")
 
     @staticmethod
     def _snapshot(msg: str) -> None:
@@ -354,8 +484,27 @@ class OmiAgent:
         except Exception as e:  # notification is best-effort
             log("notify", f"omi push failed: {e}")
 
+    async def _heartbeat(self) -> None:
+        """Tell the /muse job API this machine is up (GET /muse/hosts)."""
+        import boto3
+        j = self.cfg.get("jobs", {})
+        ddb = boto3.client("dynamodb", region_name=j.get("region", "us-west-2"))
+        while True:
+            try:
+                now = time.time()
+                await asyncio.to_thread(
+                    ddb.put_item, TableName=j.get("table", "bna-omi-jobs"),
+                    Item={"id": {"S": "host#" + j.get("host", "goatbox-lab")},
+                          "epoch": {"N": str(int(now))},
+                          "last_seen": {"S": time.strftime(
+                              "%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))}})
+            except Exception as e:
+                log("heartbeat", f"failed: {e!r}")
+            await asyncio.sleep(60)
+
     async def run(self) -> None:
         log("start", f"omi-agent watching {self.inbox}")
+        asyncio.create_task(self._heartbeat())
         while True:
             pending = sorted(p for p in self.inbox.glob("cmd-*.json"))
             for path in pending:
@@ -365,7 +514,7 @@ class OmiAgent:
                     log("intake", f"unparseable {path.name}, moved to done/")
                     path.rename(self.done / path.name)
                     continue
-                log("intake", f"{path.name}: {cmd.get('text', '')[:120]}")
+                log("intake", f"{path.name}: {first_word(cmd.get('text', ''))}…")
                 try:
                     await self.handle(cmd)
                     path.rename(self.done / path.name)
@@ -373,12 +522,20 @@ class OmiAgent:
                     # Leave the file for retry after backoff; recycle the
                     # client so a wedged CLI subprocess doesn't loop forever.
                     log("error", f"{path.name}: {e!r}; recycling session")
-                    if self.client is not None:
+                    ops_event("command", "fail", f"{path.name}: {e!r}")
+                    for c in list(self.clients.values()):
                         try:
-                            await self.client.disconnect()
+                            await c.disconnect()
                         except Exception:
                             pass
-                        self.client = None
+                    self.clients.clear()
+                    self.cost_seen.clear()
+                    if cmd.get("job_id"):
+                        # A job is reported failed, not retried: its caller
+                        # is polling and can resubmit.
+                        self._job(cmd["job_id"], status="error",
+                                  outcome="agent_error", reply=f"{e!r}"[:2000])
+                        path.rename(self.done / path.name)
                     await asyncio.sleep(10)
                     break
             await asyncio.sleep(1)

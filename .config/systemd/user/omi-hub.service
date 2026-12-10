@@ -1,0 +1,13 @@
+[Unit]
+Description=omi-hub - Omi pendant SQS consumer (spool + wake-word router + journal detector)
+Documentation=file:///home/brandon/Dropbox/secondbrain/CLAUDE.md
+
+[Service]
+Type=simple
+Environment=PATH=/home/brandon/.local/bin:/home/brandon/.npm-packages/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/python3 /home/brandon/scripts/omi-hub
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
