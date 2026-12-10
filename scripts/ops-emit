@@ -60,6 +60,11 @@ case "${1:-}" in
         detail=$(sed -n 2p "${MARK_DIR}/${unit}")
         rm -f "${MARK_DIR}/${unit}"
     fi
+    # ExecCondition= said "do not run now" (another backup is running): a skip, not a failure
+    if [ "${SERVICE_RESULT:-}" = exec-condition ]; then
+        result=skipped
+        detail="start condition not met"
+    fi
     scope=''; [ "$(id -u)" -ne 0 ] && scope='--user'
     dur=$(systemctl ${scope} show "${unit}" -p ExecMainStartTimestampMonotonic \
             -p ExecMainExitTimestampMonotonic --value 2>/dev/null | paste -sd' ' |
