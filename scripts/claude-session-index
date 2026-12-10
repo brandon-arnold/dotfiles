@@ -1,0 +1,191 @@
+#!/usr/bin/env python3
+"""
+claude-session-index
+
+Keeps a list of every Claude Code session with a short description and the
+command that resumes it. Nothing here is run by hand:
+
+  record   Claude SessionStart + Stop hooks. Reads the session's transcript and
+           updates its entry, so the list is current after every turn and
+           nothing needs to run when the machine is killed.
+  scan     Rebuild every entry from the transcripts on disk (backfill).
+
+Output:  ~/temp/claude-sessions.md    the list, newest first
+         ~/temp/claude-sessions.json  the same data, kept so an entry survives
+                                      its transcript
+
+A session can only be resumed while its transcript exists under
+~/.claude/projects; cleanupPeriodDays in ~/.claude/settings.json sets how long
+Claude keeps them.
+
+Hooks must print nothing on stdout.
+"""
+
+import fcntl
+import json
+import os
+import re
+import sys
+from datetime import datetime
+from pathlib import Path
+
+HOME = Path.home()
+OUT_DIR = Path(os.environ.get("CLAUDE_SESSION_INDEX_DIR", HOME / "temp"))
+INDEX = OUT_DIR / "claude-sessions.json"
+LIST = OUT_DIR / "claude-sessions.md"
+LOCK = OUT_DIR / ".claude-sessions.lock"
+PROJECTS = HOME / ".claude/projects"
+
+TS = re.compile(rb'"timestamp":"([^"]+)"')
+CWD = re.compile(rb'"cwd":"((?:[^"\\]|\\.)*)"')
+
+
+def local(ts):
+    """Transcript timestamps are UTC; show local time."""
+    try:
+        return (datetime.fromisoformat(ts.replace("Z", "+00:00"))
+                .astimezone().strftime("%Y-%m-%d %H:%M"))
+    except ValueError:
+        return ts
+
+
+def prompt_text(line):
+    """The text of a prompt the user typed, or None for any other line."""
+    try:
+        d = json.loads(line)
+    except ValueError:
+        return None
+    if d.get("isSidechain") or d.get("isMeta"):
+        return None
+    if (d.get("origin") or {}).get("kind", "human") != "human":
+        return None
+    content = (d.get("message") or {}).get("content")
+    if isinstance(content, list):
+        content = " ".join(c.get("text", "") for c in content
+                           if isinstance(c, dict) and c.get("type") == "text")
+    if not isinstance(content, str):
+        return None
+    content = content.strip()
+    if not content or content.startswith("<"):   # command output, reminders
+        return None
+    return content
+
+
+def read_transcript(path):
+    """Pull the description fields out of one transcript. Most lines are
+    large API records, so only the few short record types are parsed."""
+    e = {}
+    first_ts = last_ts = None
+    with open(path, "rb") as f:
+        for line in f:
+            if line.startswith(b'{"type":"ai-title"'):
+                e["ai_title"] = json.loads(line).get("aiTitle")
+            elif line.startswith((b'{"type":"custom-title"', b'{"type":"agent-name"')):
+                d = json.loads(line)
+                e["name"] = d.get("customTitle") or d.get("agentName") or e.get("name")
+            elif line.startswith(b'{"type":"last-prompt"'):
+                e["last_prompt"] = json.loads(line).get("lastPrompt")
+            elif "first_prompt" not in e and b'"type":"user"' in line[:400]:
+                text = prompt_text(line)
+                if text:
+                    e["first_prompt"] = text
+            if "cwd" not in e:
+                m = CWD.search(line[:4000])
+                if m:
+                    e["cwd"] = json.loads(b'"' + m.group(1) + b'"')
+            m = TS.search(line[:4000])
+            if m:
+                last_ts = m.group(1).decode()
+                first_ts = first_ts or last_ts
+    if first_ts:
+        e["started"] = first_ts
+        e["last_active"] = last_ts
+    return e
+
+
+def short(text, n):
+    text = " ".join((text or "").split())
+    return text if len(text) <= n else text[:n - 1] + "…"
+
+
+def tilde(path):
+    path = str(path)
+    home = str(HOME)
+    return "~" + path[len(home):] if path.startswith(home) else path
+
+
+def render(index):
+    out = ["# Claude sessions", "",
+           "Newest first. Paste the command to resume a session.", ""]
+    day = None
+    entries = sorted(index.items(), key=lambda kv: kv[1].get("last_active", ""),
+                     reverse=True)
+    for uuid, e in entries:
+        when = local(e.get("last_active", ""))
+        if when[:10] != day:
+            day = when[:10]
+            out += [f"## {day}", ""]
+        title = e.get("name") or e.get("ai_title") or short(e.get("first_prompt"), 60) \
+            or "(untitled)"
+        cwd = e.get("cwd") or str(HOME)
+        gone = "" if e.get("transcript") and os.path.exists(e["transcript"]) \
+            else " (transcript deleted, cannot resume)"
+        out.append(f"- **{title}**, {when[11:]}, started {local(e.get('started', ''))}{gone}")
+        if e.get("first_prompt"):
+            out.append(f"  - First: {short(e['first_prompt'], 160)}")
+        if e.get("last_prompt") and e.get("last_prompt") != e.get("first_prompt"):
+            out.append(f"  - Last: {short(e['last_prompt'], 160)}")
+        out.append(f"  - `cd {tilde(cwd)} && claude --resume {uuid}`")
+        out.append("")
+    return "\n".join(out)
+
+
+def update(paths):
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    with LOCK.open("w") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        try:
+            index = json.loads(INDEX.read_text())
+        except (OSError, ValueError):
+            index = {}
+        for path in paths:
+            try:
+                e = read_transcript(path)
+            except OSError:
+                continue
+            if not e.get("first_prompt") and not e.get("ai_title"):
+                continue          # opened and closed without a prompt
+            e["transcript"] = str(path)
+            index[Path(path).stem] = {**index.get(Path(path).stem, {}), **e}
+        for target, text in ((INDEX, json.dumps(index, indent=2) + "\n"),
+                             (LIST, render(index) + "\n")):
+            tmp = target.with_name(target.name + ".tmp")
+            tmp.write_text(text)
+            tmp.replace(target)
+
+
+def cmd_record():
+    try:
+        data = json.loads(sys.stdin.read() or "{}")
+    except ValueError:
+        data = {}
+    path = data.get("transcript_path")
+    if path and os.path.exists(path):
+        update([path])
+
+
+def cmd_scan():
+    update(sorted(PROJECTS.glob("*/*.jsonl")))
+
+
+COMMANDS = {"record": cmd_record, "scan": cmd_scan}
+
+if __name__ == "__main__":
+    name = sys.argv[1] if len(sys.argv) > 1 else ""
+    if name not in COMMANDS:
+        sys.exit(f"usage: claude-session-index {{{'|'.join(COMMANDS)}}}")
+    try:
+        COMMANDS[name]()
+    except Exception:  # a hook must never break Claude
+        if name == "scan":
+            raise

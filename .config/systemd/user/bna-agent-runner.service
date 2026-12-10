@@ -1,0 +1,14 @@
+[Unit]
+Description=bna-agent-runner - hands commands addressed to this machine to a Claude agent, and serves the switchboard page
+Documentation=file:///home/brandon/Dropbox/secondbrain/_muse-command-api.md
+After=network-online.target
+
+[Service]
+Type=simple
+Environment=PATH=/home/brandon/.local/bin:/home/brandon/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/home/brandon/bin/bna-agent-runner
+Restart=always
+RestartSec=15
+
+[Install]
+WantedBy=default.target

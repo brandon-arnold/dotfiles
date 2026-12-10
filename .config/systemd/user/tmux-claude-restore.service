@@ -11,6 +11,10 @@ RemainAfterExit=yes
 # tmux and every Claude session it starts outlive this unit; never kill them if
 # the unit is stopped or restarted.
 KillMode=process
+# Wait for the network before restoring, else Claude's Remote Control bridge
+# fails its startup connection and never retries (seen 2026-12-06). Proceeds
+# after 90s regardless so an offline boot still restores the sessions.
+ExecStartPre=/usr/bin/zsh -c 'for i in {1..45}; do curl -sm 5 https://claude.ai -o /dev/null && exit 0; sleep 2; done; exit 0'
 # A login shell, so tmux and Claude get the normal PATH and environment.
 ExecStart=/usr/bin/zsh -l -c 'exec %h/scripts/tmux-claude-state restore'
 

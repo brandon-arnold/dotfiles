@@ -1,0 +1,9 @@
+[Unit]
+Description=Snapshot ~/Dropbox/secondbrain into the git mirror at ~/secondbrain-history
+Documentation=file://%h/.local/bin/sb-snapshot
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/sb-snapshot
+Nice=19
+IOSchedulingClass=idle
