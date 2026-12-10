@@ -1,0 +1,77 @@
+#!/bin/bash
+#
+# whatsapp-bridge-repair
+#
+# Re-links the Hermes WhatsApp bridge after WhatsApp has logged it out.
+# Run it with the phone in hand. It stops hermes-gateway, sets the dead
+# session aside, prints an 8-character pairing code, waits for the phone to
+# accept it, then restarts the gateway and checks the bridge.
+#
+# The bridge is the 206 account (12063959721, "Goat"); it sends TO the
+# 337 / glasses account. Linking the 337 account instead makes the bridge
+# message itself and nothing is ever read out (happened 2026-08-31).
+# On the phone, in the 206 account:
+#   Settings > Linked Devices > Link a Device > Link with phone number instead
+# The WhatsApp app must be up to date or linking fails.
+
+set -u
+PHONE="12063959721"
+WA="$HOME/.hermes/whatsapp"
+BRIDGE="$HOME/.hermes/hermes-agent/scripts/whatsapp-bridge"
+
+if curl -s -m 5 http://127.0.0.1:3000/health | grep -q "\"status\":\"connected\""; then
+    echo "The bridge is connected. Nothing to repair."; exit 0
+fi
+
+work=$(mktemp -d); trap "rm -rf $work" EXIT
+ln -s "$BRIDGE/node_modules" "$work/node_modules"
+cat > "$work/pair.mjs" <<"JS"
+import { makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, Browsers } from "@whiskeysockets/baileys";
+import pino from "pino";
+const SESSION = process.argv[2], PHONE = process.argv[3];
+let asked = false;
+async function start() {
+  const { state, saveCreds } = await useMultiFileAuthState(SESSION);
+  const { version } = await fetchLatestBaileysVersion();
+  // Stock browser name: a custom one breaks linking by code.
+  const sock = makeWASocket({ version, auth: state, logger: pino({ level: "silent" }),
+    printQRInTerminal: false, browser: Browsers.ubuntu("Chrome"),
+    syncFullHistory: false, markOnlineOnConnect: false });
+  sock.ev.on("creds.update", saveCreds);
+  sock.ev.on("connection.update", async (u) => {
+    if (u.qr && !asked && !state.creds.registered) {
+      asked = true;
+      try { console.log("\nPairing code:  " + await sock.requestPairingCode(PHONE) + "\n\nWaiting for the phone..."); }
+      catch (e) { console.log("Could not get a pairing code: " + (e?.message || e)); process.exit(2); }
+    }
+    if (u.connection === "open") {
+      console.log("Linked as " + sock.user?.id);
+      setTimeout(() => process.exit(0), 8000);
+    }
+    if (u.connection === "close") {
+      const reason = u.lastDisconnect?.error?.output?.statusCode;
+      if (reason === DisconnectReason.loggedOut || reason === 401) { console.log("WhatsApp refused the link (401)."); process.exit(3); }
+      setTimeout(start, 1500);   // 515 after pairing is a normal restart
+    }
+  });
+}
+start();
+JS
+
+systemctl --user stop hermes-gateway
+aside="$WA/session.logged-out-$(date +%Y%m%d-%H%M)"
+[ -d "$WA/session" ] && mv "$WA/session" "$aside" && echo "Old session set aside: $aside"
+mkdir -p "$WA/session"
+
+if ! timeout 300 node "$work/pair.mjs" "$WA/session" "$PHONE"; then
+    echo "Linking did not complete. The gateway is stopped; run this again to retry."
+    exit 1
+fi
+
+systemctl --user start hermes-gateway
+for _ in $(seq 1 30); do
+    curl -s -m 3 http://127.0.0.1:3000/health | grep -q "\"status\":\"connected\"" && break
+    sleep 2
+done
+curl -s -m 3 http://127.0.0.1:3000/health; echo
+echo "Send a test and confirm it arrives in the 337 chat; a success reply from the bridge is not proof of delivery."

@@ -1,0 +1,7 @@
+[Unit]
+Description=whatsapp-bridge-check - alert on Discord when the Hermes WhatsApp bridge is down
+
+[Service]
+Type=oneshot
+Environment=PATH=/home/brandon/.local/bin:/home/brandon/.npm-packages/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/home/brandon/scripts/whatsapp-bridge-check

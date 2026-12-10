@@ -1,0 +1,60 @@
+#!/bin/bash
+#
+# whatsapp-bridge-check
+#
+# Agent replies (omi-agent, omi-yeoman, Hermes) reach Brandon through the
+# Hermes WhatsApp bridge on 127.0.0.1:3000. WhatsApp can sign that linked
+# device out at any time; the bridge then crash-loops and every reply is
+# dropped without anyone being told (2026-08-23 for 8 days, 2026-10-17 for
+# 45 days). This asks the bridge for its status and says so on Discord
+# #goatbox-lab, which does not depend on WhatsApp.
+#
+# Run by whatsapp-bridge-check.timer every 15 minutes.
+#   down on two checks in a row -> one alert, repeated once a day while down
+#   back up after an alert      -> one "recovered" message
+#   --test                      -> send a test message and exit
+#
+# To fix a logged-out bridge: ~/scripts/whatsapp-bridge-repair
+
+CHANNEL="1504360370070880286"          # Discord #goatbox-lab (infra)
+OPENCLAW="/home/brandon/.npm-packages/bin/openclaw"
+STATE="$HOME/omi/whatsapp-bridge-check.state"
+LOG="$HOME/.hermes/whatsapp/bridge.log"
+HOST="$(hostname)"
+
+say() {
+    logger -t whatsapp-bridge-check -- "$1"
+    "$OPENCLAW" message send --channel discord --target "channel:${CHANNEL}" \
+        --message "[whatsapp-bridge/${HOST}] $1" >/dev/null 2>&1 \
+        || logger -t whatsapp-bridge-check -p user.err -- "Discord notify FAILED for: $1"
+}
+
+if [ "$1" = "--test" ]; then
+    say "test: the alert path works"
+    exit 0
+fi
+
+fails=0; alerted=0
+[ -r "$STATE" ] && . "$STATE"
+now=$(date +%s)
+
+status=$(curl -s -m 5 http://127.0.0.1:3000/health \
+    | python3 -c "import sys,json; print(json.load(sys.stdin).get(\"status\",\"\"))" 2>/dev/null)
+[ -n "$status" ] || status="unreachable"
+
+if [ "$status" = "connected" ]; then
+    [ "$alerted" -gt 0 ] && say "recovered: bridge is connected again"
+    fails=0; alerted=0
+else
+    fails=$((fails + 1))
+    if [ "$fails" -ge 2 ] && { [ "$alerted" -eq 0 ] || [ $((now - alerted)) -ge 86400 ]; }; then
+        why="status ${status}"
+        tail -n 6 "$LOG" 2>/dev/null | grep -q "Logged out" \
+            && why="WhatsApp logged the bridge out; it needs re-linking (~/scripts/whatsapp-bridge-repair)"
+        say "DOWN: agent replies are not reaching WhatsApp or the glasses. ${why}"
+        alerted=$now
+    fi
+fi
+
+printf "fails=%s\nalerted=%s\n" "$fails" "$alerted" > "$STATE"
+exit 0
