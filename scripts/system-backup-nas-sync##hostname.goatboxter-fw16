@@ -56,6 +56,7 @@ echo "system-backup-nas-sync on $(date)"
 
 if ! ssh -o ConnectTimeout=10 -o BatchMode=yes "${NAS_HOST}" true 2>/dev/null; then
     echo "NAS is not reachable via SSH (${NAS_HOST}), skipping sync"
+    /home/brandon/scripts/ops-emit --mark system-backup-nas-sync.service skipped "NAS not reachable via SSH (${NAS_HOST})"
     exit 0
 fi
 

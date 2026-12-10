@@ -1,0 +1,8 @@
+[Unit]
+Description=Tell Axiom this machine is awake (bna-ops-events heartbeat)
+# The went-quiet detectors for this laptop count these to know how long it has
+# been awake, so a sleeping laptop never looks like a job that stopped running.
+
+[Service]
+Type=oneshot
+ExecStart=%h/scripts/ops-emit power heartbeat heartbeat

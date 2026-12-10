@@ -80,6 +80,7 @@ if ! /home/brandon/scripts/touch-date-check \
      -s "${SECONDS_BETWEEN_BACKUPS}"
 then
     echo "Canceling, as not enough time has elapsed since last backup."
+    /home/brandon/scripts/ops-emit --mark system-image-backup.service skipped "not due: last image is under ${DAYS_BETWEEN_BACKUPS} days old"
     exit 0
 fi
 

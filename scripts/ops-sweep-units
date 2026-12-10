@@ -1,0 +1,17 @@
+#!/bin/bash
+# ops-sweep-units -- report to Axiom whether each long-running user service is
+# up. One event per unit in bna-ops-events (system "services", result up|down).
+# The detectors in Axiom alert on a "down", and on the sweep itself going quiet
+# (which on an always-on machine means the machine or its network is down).
+#
+#   ops-sweep-units <unit> [<unit> ...]
+EMIT="$(dirname "$(readlink -f "$0")")/ops-emit"
+for u in "$@"; do
+    state=$(systemctl --user is-active "$u" 2>/dev/null)
+    if [ "${state}" = active ]; then
+        "${EMIT}" services "$u" up
+    else
+        "${EMIT}" services "$u" down "state: ${state:-unknown}"
+    fi
+done
+exit 0

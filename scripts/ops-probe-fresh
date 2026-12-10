@@ -1,0 +1,37 @@
+#!/bin/bash
+# ops-probe-fresh -- report to Axiom whether a feed that no code of ours writes
+# is still landing. Looks at the newest file matching a pattern and emits
+# "fresh" or "stale" through ops-emit; the detectors live in Axiom.
+#
+#   ops-probe-fresh <system> <max-age-hours> <dir> <name-pattern>
+#
+#   ops-probe-fresh health-auto-export 24 \
+#       "$HOME/Dropbox/Apps/Health Auto Export/Health Auto Export/Apple Health/daily" \
+#       'HealthAutoExport-2*.json'
+#
+# Self-contained on purpose: it needs only the folder, ops-emit and the Axiom
+# logger key, so it moves to another host (the TrueNAS, once it has containers)
+# with its timer and nothing else.
+
+system="$1"; max_h="$2"; dir="$3"; pat="$4"
+EMIT="$(dirname "$(readlink -f "$0")")/ops-emit"
+
+if [ ! -d "${dir}" ]; then
+    "${EMIT}" "${system}" probe stale "folder missing: ${dir}"
+    exit 0
+fi
+
+newest=$(find "${dir}" -maxdepth 1 -type f -name "${pat}" -printf '%T@ %f\n' 2>/dev/null |
+         sort -n | tail -1)
+if [ -z "${newest}" ]; then
+    "${EMIT}" "${system}" probe stale "no file matches ${pat} in ${dir}"
+    exit 0
+fi
+
+mtime=${newest%% *}; name=${newest#* }
+age_h=$(awk -v m="${mtime}" -v n="$(date +%s)" 'BEGIN { printf "%.1f", (n - m) / 3600 }')
+result=fresh
+awk -v a="${age_h}" -v x="${max_h}" 'BEGIN { exit !(a > x) }' && result=stale
+
+"${EMIT}" "${system}" probe "${result}" "newest ${name}, written ${age_h} h ago (limit ${max_h} h)"
+exit 0

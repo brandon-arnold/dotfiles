@@ -70,6 +70,7 @@ echo "backup rsync on $(date)"
 # Check if NAS is reachable before doing anything
 if ! ssh -o BatchMode=yes -o ConnectTimeout=10 bkp9700@truenas.bant true 2>/dev/null; then
     echo "NAS unreachable, skipping backup"
+    /home/brandon/scripts/ops-emit --mark personal-backup.service skipped "NAS unreachable"
     exit 0
 fi
 

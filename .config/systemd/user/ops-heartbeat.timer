@@ -1,0 +1,9 @@
+[Unit]
+Description=Awake heartbeat to Axiom every 10 minutes
+
+[Timer]
+OnCalendar=*:0/10
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

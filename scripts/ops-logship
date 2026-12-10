@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""ops-logship -- ship the journal lines of chosen units to Axiom dataset
+bna-ops-logs, one event per line, so what a job or service printed can be read
+somewhere other than journalctl on the machine it ran on.
+
+    ops-logship user:omi-hub.service system:personal-backup.service ...
+
+Follows the journal (stdout, stderr and systemd's own lines about each unit),
+batches for a few seconds, and posts. The journal cursor is saved after every
+successful post, so a restart or an Axiom outage neither loses nor repeats
+lines: on start it resumes from the saved cursor.
+
+Each event: host, unit, scope (user|system), message, priority (0-7, journal
+levels; 3 = error), pid. The event dataset bna-ops-events (ok/fail per run,
+up/down) is separate and is what the detectors watch; this one is for reading.
+"""
+import json, os, select, socket, subprocess, sys, time, urllib.request
+
+HOST = socket.gethostname()
+KEY_FILE = f"/home/brandon/.bna-private/axiom-bna/{HOST}-bna-logger-api-key"
+URL = "https://api.axiom.co/v1/datasets/bna-ops-logs/ingest"
+STATE = os.path.expanduser("~/.local/state/ops-logship")
+CURSOR = os.path.join(STATE, "cursor")
+FLUSH_SECONDS, FLUSH_LINES, MAX_BUFFER, LINE_CAP = 5, 500, 20000, 16 * 1024
+
+
+def post(events):
+    key = open(KEY_FILE).read().strip()
+    req = urllib.request.Request(URL, json.dumps(events).encode(), {
+        "Authorization": "Bearer " + key, "Content-Type": "application/json"})
+    urllib.request.urlopen(req, timeout=20)
+
+
+def text(v):
+    if isinstance(v, list):                       # journald gives non-UTF-8 as a byte list
+        v = bytes(v).decode("utf-8", "replace")
+    return (v or "")[:LINE_CAP]
+
+
+def main():
+    units = [a.split(":", 1) for a in sys.argv[1:]]
+    if not units:
+        sys.exit(__doc__)
+    os.makedirs(STATE, exist_ok=True)
+    cmd = ["journalctl", "--follow", "--output=json", "--no-pager"]
+    try:
+        cmd.append("--after-cursor=" + open(CURSOR).read().strip())
+    except OSError:
+        cmd.append("--since=now")
+    first = True
+    for scope, unit in units:
+        own, about = (("_SYSTEMD_USER_UNIT", "USER_UNIT") if scope == "user"
+                      else ("_SYSTEMD_UNIT", "UNIT"))
+        for field in (own, about):
+            if not first:
+                cmd.append("+")                   # OR between match groups
+            cmd.append(f"{field}={unit}")
+            first = False
+    j = subprocess.Popen(cmd, stdout=subprocess.PIPE)
+
+    buf, cursor, last = [], None, time.monotonic()
+    while True:
+        ready, _, _ = select.select([j.stdout], [], [], 1.0)
+        if ready:
+            line = j.stdout.readline()
+            if not line:
+                sys.exit("journalctl exited")     # systemd restarts us
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            # systemd's own lines about a unit name it in USER_UNIT / UNIT
+            user_unit = d.get("USER_UNIT") or d.get("_SYSTEMD_USER_UNIT")
+            e = {
+                "_time": int(d["__REALTIME_TIMESTAMP"]) // 1000,   # ms since epoch
+                "host": HOST,
+                "unit": user_unit or d.get("UNIT") or d.get("_SYSTEMD_UNIT") or "",
+                "scope": "user" if user_unit else "system",
+                "message": text(d.get("MESSAGE")),
+                "priority": int(d.get("PRIORITY", 6)),
+            }
+            if d.get("_PID"):
+                e["pid"] = int(d["_PID"])
+            buf.append(e)
+            cursor = d.get("__CURSOR")
+            if len(buf) > MAX_BUFFER:             # Axiom unreachable for a long time
+                del buf[:len(buf) - MAX_BUFFER]
+        if buf and (len(buf) >= FLUSH_LINES or time.monotonic() - last >= FLUSH_SECONDS):
+            try:
+                post(buf)
+                buf = []
+                if cursor:
+                    with open(CURSOR + ".tmp", "w") as f:
+                        f.write(cursor)
+                    os.replace(CURSOR + ".tmp", CURSOR)
+            except Exception as x:                # keep the buffer, try again next round
+                print(f"post failed, {len(buf)} lines held: {x!r}", file=sys.stderr, flush=True)
+            last = time.monotonic()
+
+
+if __name__ == "__main__":
+    main()
