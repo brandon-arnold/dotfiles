@@ -1,0 +1,12 @@
+[Unit]
+Description=Daily purser digest
+Documentation=file:///home/brandon/scripts/purser-herald
+
+[Timer]
+# After purser.timer (06:30 +up to 30m jitter) has had time to land.
+OnCalendar=*-*-* 07:30:00
+RandomizedDelaySec=10m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

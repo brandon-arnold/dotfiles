@@ -1,0 +1,2837 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["matplotlib>=3.9"]
+# ///
+# purser — the ship's officer who keeps the accounts.
+#
+# Pulls every connected account from SimpleFIN Bridge into a local SQLite
+# ledger, so an agent can answer "what is my financial position" with SQL
+# instead of an API call per question.
+#
+# SimpleFIN is read-only by construction: the access URL cannot move money.
+# Nothing in this pipeline holds a credential that could.
+#
+# The ledger is NOT in Dropbox and NOT in secondbrain. Account-level
+# financial data does not belong in a synced markdown tree.
+#
+# Secrets:  ~/.bna-private/simplefin-access-url   (mode 600)
+# Ledger:   ~/fin/ledger.db                       (dir mode 700)
+#
+#   purser claim <setup-token>   one-time: exchange token for access URL
+#   purser sync [--days N]       pull accounts + recent transactions
+#   purser backfill --years N    walk history back in 90-day windows
+#   purser status                balances, net worth, staleness
+#   purser accounts              per-account detail incl. connection health
+#   purser sheet [--md|--json]   balance sheet by owner: Mine / Joint / Nicole
+#   purser history ...           daily snapshots of the sheet (backfill, show)
+#   purser goal ...              targets with dates, drawn on the charts
+#   purser assume ...            rates and cadences the projection uses
+#   purser project [--months N]  liquid cash and total debt, month by month
+#   purser chart                 PNG charts into ~/fin/charts/ (also monthly from sync)
+#
+# SimpleFIN quotas: <=24 requests/day, <=90 days per query. backfill counts
+# its own requests and refuses to exceed the daily budget.
+
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+import sqlite3
+import sys
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
+
+ACCESS_FILE = Path("~/.bna-private/simplefin-access-url").expanduser()
+LEDGER_DIR = Path("~/fin").expanduser()
+LEDGER = LEDGER_DIR / "ledger.db"
+
+DAILY_REQUEST_BUDGET = 24
+WINDOW_DAYS = 45  # live API warns above this; docs claim 90
+USER_AGENT = "purser/1.0 (personal ledger sync)"
+
+SCHEMA = """
+-- The live bridge (beta-bridge.simplefin.org, MX-backed) returns institution
+-- identity in a top-level `connections` array keyed by conn_id, NOT in a
+-- per-account `org` object as the published spec describes. We store both:
+-- connections when present, per-account org_* as the spec fallback.
+CREATE TABLE IF NOT EXISTS connections (
+    conn_id     TEXT PRIMARY KEY,
+    name        TEXT,
+    org_id      TEXT,
+    org_name    TEXT,
+    org_url     TEXT,
+    first_seen  INTEGER NOT NULL,
+    last_seen   INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS accounts (
+    id                TEXT PRIMARY KEY,
+    conn_id           TEXT,
+    org_id            TEXT,
+    org_name          TEXT,
+    org_domain        TEXT,
+    name              TEXT,
+    currency          TEXT,
+    balance           TEXT,
+    available_balance TEXT,
+    balance_date      INTEGER,
+    extra_json        TEXT,
+    first_seen        INTEGER NOT NULL,
+    last_seen         INTEGER NOT NULL
+);
+
+-- One row per (account, balance-date). Net worth over time falls out of this.
+CREATE TABLE IF NOT EXISTS balance_history (
+    account_id        TEXT NOT NULL,
+    balance_date      INTEGER NOT NULL,
+    balance           TEXT,
+    available_balance TEXT,
+    recorded_at       INTEGER NOT NULL,
+    PRIMARY KEY (account_id, balance_date)
+);
+
+CREATE TABLE IF NOT EXISTS transactions (
+    id             TEXT PRIMARY KEY,
+    account_id     TEXT NOT NULL,
+    posted         INTEGER,
+    transacted_at  INTEGER,
+    amount         TEXT,
+    description    TEXT,
+    payee          TEXT,
+    memo           TEXT,
+    pending        INTEGER NOT NULL DEFAULT 0,
+    extra_json     TEXT,
+    first_seen     INTEGER NOT NULL,
+    last_seen      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_txn_account_posted ON transactions (account_id, posted DESC);
+CREATE INDEX IF NOT EXISTS ix_txn_posted        ON transactions (posted DESC);
+
+-- Holdings are a point-in-time snapshot, not an accumulating log: one row
+-- per (account, holding, snapshot day).
+CREATE TABLE IF NOT EXISTS holdings (
+    account_id     TEXT NOT NULL,
+    holding_id     TEXT NOT NULL,
+    snapshot_day   TEXT NOT NULL,
+    created        INTEGER,
+    symbol         TEXT,
+    description    TEXT,
+    shares         TEXT,
+    market_value   TEXT,
+    cost_basis     TEXT,
+    purchase_price TEXT,
+    currency       TEXT,
+    recorded_at    INTEGER NOT NULL,
+    PRIMARY KEY (account_id, holding_id, snapshot_day)
+);
+
+-- Assets and liabilities SimpleFIN cannot reach (home value, mortgage,
+-- private holdings). Hand-maintained, so `as_of` matters: a manual figure
+-- goes stale silently in a way a synced one does not.
+-- One row per balance-sheet cell per day, so the sheet has a history even for
+-- hand-entered rows. `purser sync` writes today's; `purser history backfill`
+-- rebuilds the past from balance_history (manual rows are held flat there).
+CREATE TABLE IF NOT EXISTS sheet_history (
+    day         TEXT NOT NULL,      -- YYYY-MM-DD, local
+    owner       TEXT NOT NULL,
+    row_key     TEXT NOT NULL,      -- cash | credit | retirement | investment | other
+                                    -- | loan:<account id> | real_estate:<account id>
+    label       TEXT,
+    amount      TEXT NOT NULL,
+    recorded_at INTEGER NOT NULL,
+    PRIMARY KEY (day, owner, row_key)
+);
+
+-- Targets Brandon set, drawn as the goal path on the charts. `series` is a
+-- sheet row_key; `owner` NULL means Mine + Joint together. kind: reach = get
+-- to `target` by `by_date`; floor = never go below `target`.
+CREATE TABLE IF NOT EXISTS goals (
+    key         TEXT PRIMARY KEY,
+    label       TEXT NOT NULL,
+    series      TEXT NOT NULL,
+    owner       TEXT,
+    kind        TEXT NOT NULL DEFAULT 'reach',
+    target      TEXT NOT NULL,
+    by_date     TEXT,
+    note        TEXT,
+    updated_at  INTEGER NOT NULL
+);
+
+-- Rates and cadences the projection runs on. Anything here is an input Brandon
+-- can change; the chart footer says which ones are still placeholders.
+CREATE TABLE IF NOT EXISTS assumptions (
+    key         TEXT PRIMARY KEY,
+    value       TEXT NOT NULL,
+    note        TEXT,
+    assumed     INTEGER NOT NULL DEFAULT 1,   -- 1 = placeholder, 0 = confirmed figure
+    updated_at  INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS manual_accounts (
+    id           TEXT PRIMARY KEY,
+    institution  TEXT,
+    name         TEXT NOT NULL,
+    category     TEXT NOT NULL,
+    balance      TEXT NOT NULL,
+    currency     TEXT DEFAULT 'USD',
+    as_of        INTEGER NOT NULL,
+    note         TEXT,
+    updated_at   INTEGER NOT NULL
+);
+
+-- Category overrides for synced accounts. The heuristic is a default, not
+-- an authority; anything set here wins.
+CREATE TABLE IF NOT EXISTS account_meta (
+    account_id  TEXT PRIMARY KEY,
+    category    TEXT,
+    owner       TEXT,
+    note        TEXT,
+    updated_at  INTEGER NOT NULL
+);
+
+-- Who an expense belongs to is not always who owns the card. A storage unit
+-- or the phone bill can be a joint household cost paid from a personal card.
+-- Account ownership cannot express that, so payee rules override it per
+-- merchant. Longest pattern wins, so a specific rule beats a general one.
+CREATE TABLE IF NOT EXISTS payee_rules (
+    pattern     TEXT PRIMARY KEY,   -- matched case-insensitively as a substring
+    owner       TEXT,
+    category    TEXT,
+    label       TEXT,               -- free-text tag for reporting
+    note        TEXT,
+    updated_at  INTEGER NOT NULL
+);
+
+-- Manual tags for individual transactions. Some spending is opaque at the
+-- feed level -- "PAYPAL INST XFER", a cheque number, a cash withdrawal --
+-- and only Brandon knows what it was for. Keyed on the SimpleFIN transaction
+-- id, which is stable across syncs, so a tag survives every later refresh.
+CREATE TABLE IF NOT EXISTS txn_tags (
+    txn_id      TEXT PRIMARY KEY,
+    label       TEXT NOT NULL,      -- reporting bucket
+    note        TEXT,               -- what it actually was, in Brandon's words
+    owner       TEXT,               -- overrides the account's owner
+    category    TEXT,               -- overrides the account's category
+    updated_at  INTEGER NOT NULL
+);
+
+-- Spend buckets. A bucket is where a label's spending is reported. need_rank 0
+-- is a need; higher ranks are less needed, ordered least-needed first (1 is the
+-- most discretionary). Rank -1 is excluded from spending altogether (card
+-- payments the matcher could not pair, business outlays).
+CREATE TABLE IF NOT EXISTS buckets (
+    bucket      TEXT PRIMARY KEY,
+    need_rank   INTEGER NOT NULL,
+    note        TEXT,
+    updated_at  INTEGER NOT NULL
+);
+
+-- A label (from a payee rule or a transaction tag) belongs to one bucket.
+CREATE TABLE IF NOT EXISTS labels (
+    label       TEXT PRIMARY KEY,
+    bucket      TEXT NOT NULL,
+    note        TEXT,
+    updated_at  INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sync_log (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at     INTEGER NOT NULL,
+    finished_at    INTEGER,
+    ok             INTEGER,
+    kind           TEXT,
+    window_start   INTEGER,
+    window_end     INTEGER,
+    accounts_seen  INTEGER DEFAULT 0,
+    txns_new       INTEGER DEFAULT 0,
+    txns_updated   INTEGER DEFAULT 0,
+    holdings_seen  INTEGER DEFAULT 0,
+    errors_json    TEXT
+);
+"""
+
+
+CATEGORIES = ("cash", "credit", "loan", "investment", "retirement",
+              "real_estate", "other")
+
+# Whose money it actually is. A flat net worth over accounts of mixed
+# ownership is wrong in both directions: it counts payroll float and
+# business funds as spendable, and it counts all of a joint balance as his.
+# "spouse" is Nicole's own money, held outside the feed and entered by hand;
+# "joint_spouse" is the shared accounts.
+OWNERS = ("personal", "joint_spouse", "spouse", "business", "custodial")
+
+# Ordered — "Nanny Joint Checking" must not match on JOINT.
+_OWNER_PATTERNS = (
+    ("custodial",    ("NANNY", "PAYROLL", "ESCROW", "CUSTODIAL", "UTMA", "529")),
+    ("business",     ("LLC", " INC", "CORP", "BUSINESS", "BIZ")),
+    ("joint_spouse", ("JOINT",)),
+)
+
+
+def owner_of(name: str, category: str | None = None) -> str:
+    """Whose money an account holds. Category matters: an employer-sponsored
+    retirement plan carries the EMPLOYER's name ("META PLATFORMS, INC. 401(K)")
+    while being entirely the employee's money, so a bare name match on "INC"
+    hands a personal 401(k) to the business. Custodial still wins over that,
+    because a 529 or UTMA genuinely is held for someone else."""
+    up = (name or "").upper()
+    custodial = _OWNER_PATTERNS[0]
+    if any(pat in up for pat in custodial[1]):
+        return "custodial"
+    if category in ("retirement", "investment"):
+        return "personal"
+    for owner, pats in _OWNER_PATTERNS[1:]:
+        if any(pat in up for pat in pats):
+            return owner
+    return "personal"
+
+# Ordered: the first bucket whose patterns hit wins. Retirement must precede
+# cash ("GE AEROSPACE RETIREMENT SAVING" contains SAVING); credit must precede
+# cash ("Blue Cash Preferred" contains CASH).
+_CATEGORY_PATTERNS = (
+    ("retirement", ("401(K)", "401K", "403(B)", "IRA", "ROTH", "RETIREMENT",
+                    "PENSION", "TSP")),
+    ("loan",       ("AUTO", "MORTGAGE", "LOAN", "HELOC", "STUDENT")),
+    ("real_estate",("HOME VALUE", "PROPERTY", "REAL ESTATE", "RESIDENCE")),
+    ("credit",     ("CREDIT", "CARD", "VISA", "MASTERCARD", "AMEX", "DISCOVER",
+                    "PLATINUM", "BLUE CASH", "FREEDOM", "VENTURE", "SIMPLICITY",
+                    "REWARDS", "SIGNATURE")),
+    ("investment", ("BROKERAGE", "TAXABLE", "INVEST")),
+    ("cash",       ("CHECKING", "CHCKNG", "SAVINGS", "SAVING", "MONEY MARKET",
+                    "CASH MGMT", "DEPOSIT")),
+)
+
+
+def categorize(name: str, balance) -> str:
+    """Heuristic default category. Overridable via `purser classify set`."""
+    up = (name or "").upper()
+    for cat, pats in _CATEGORY_PATTERNS:
+        if any(pat in up for pat in pats):
+            return cat
+    # No keyword matched: a negative balance is a debt of some kind.
+    return "credit" if dec(balance) < 0 else "cash"
+
+
+# ---------------------------------------------------------------- utilities
+
+
+def die(msg: str, code: int = 1) -> None:
+    print(f"purser: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def now() -> int:
+    return int(time.time())
+
+
+def dec(value) -> Decimal:
+    """SimpleFIN sends amounts as decimal strings. Never parse money as float."""
+    if value is None or value == "":
+        return Decimal(0)
+    try:
+        return Decimal(str(value))
+    except InvalidOperation:
+        return Decimal(0)
+
+
+def fmt_money(value, currency: str = "USD") -> str:
+    d = dec(value)
+    sign = "-" if d < 0 else ""
+    sym = "$" if currency in ("USD", "", None) else f"{currency} "
+    return f"{sign}{sym}{abs(d):,.2f}"
+
+
+def fmt_ts(ts) -> str:
+    if not ts:
+        return "never"
+    return datetime.fromtimestamp(int(ts), tz=timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M")
+
+
+def fmt_day(ts) -> str:
+    if not ts:
+        return "?"
+    return datetime.fromtimestamp(int(ts), tz=timezone.utc).astimezone().strftime("%Y-%m-%d")
+
+
+# ------------------------------------------------------------------- access
+
+
+def read_access_url() -> str:
+    if not ACCESS_FILE.exists():
+        die(
+            f"no access URL at {ACCESS_FILE}\n"
+            "        Run: purser claim <setup-token>\n"
+            "        Get a setup token at https://bridge.simplefin.org/simplefin/create"
+        )
+    url = ACCESS_FILE.read_text().strip()
+    if not url.startswith("http"):
+        die(f"{ACCESS_FILE} does not look like an access URL")
+    return url
+
+
+def split_auth(access_url: str) -> tuple[str, str | None]:
+    """Return (base_url_without_credentials, basic_auth_header_value)."""
+    parts = urlsplit(access_url)
+    if not parts.username:
+        return access_url.rstrip("/"), None
+    netloc = parts.hostname or ""
+    if parts.port:
+        netloc = f"{netloc}:{parts.port}"
+    clean = urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+    raw = f"{parts.username}:{parts.password or ''}".encode()
+    return clean.rstrip("/"), "Basic " + base64.b64encode(raw).decode()
+
+
+def claim(setup_token: str) -> None:
+    """Exchange a one-time setup token for a permanent access URL."""
+    token = setup_token.strip()
+    try:
+        claim_url = base64.b64decode(token, validate=True).decode().strip()
+    except Exception:
+        die("setup token is not valid base64 — copy the whole blob, no line breaks")
+    if not claim_url.startswith("http"):
+        die(f"decoded token is not a URL: {claim_url[:80]!r}")
+
+    if ACCESS_FILE.exists():
+        die(
+            f"{ACCESS_FILE} already exists — refusing to overwrite.\n"
+            "        A setup token can only be exchanged once; if you need to re-claim,\n"
+            "        move the old file aside first."
+        )
+
+    req = urllib.request.Request(
+        claim_url, data=b"", method="POST", headers={"User-Agent": USER_AGENT}
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            access_url = resp.read().decode().strip()
+    except urllib.error.HTTPError as e:
+        die(f"claim failed: HTTP {e.code} {e.reason}\n        {e.read().decode()[:300]}")
+    except urllib.error.URLError as e:
+        die(f"claim failed: {e.reason}")
+
+    if not access_url.startswith("http"):
+        die(f"claim returned something that is not a URL: {access_url[:120]!r}")
+
+    ACCESS_FILE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    ACCESS_FILE.touch(mode=0o600)
+    ACCESS_FILE.write_text(access_url + "\n")
+    os.chmod(ACCESS_FILE, 0o600)
+    host = urlsplit(access_url).hostname
+    print(f"Access URL stored in {ACCESS_FILE} (mode 600), host {host}.")
+    print("Next: purser sync")
+
+
+# ---------------------------------------------------------------------- api
+
+
+def fetch_accounts(start: int | None, end: int | None, pending: bool = True) -> dict:
+    base, auth = split_auth(read_access_url())
+    params = ["version=2"]
+    if start is not None:
+        params.append(f"start-date={start}")
+    if end is not None:
+        params.append(f"end-date={end}")
+    if pending:
+        params.append("pending=1")
+    url = f"{base}/accounts?" + "&".join(params)
+
+    headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
+    if auth:
+        headers["Authorization"] = auth
+
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=180) as resp:
+            body = resp.read().decode()
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode()[:300]
+        if e.code in (401, 403):
+            die(f"HTTP {e.code} — access URL rejected. Re-claim a setup token.\n        {detail}")
+        die(f"HTTP {e.code} {e.reason}\n        {detail}")
+    except urllib.error.URLError as e:
+        die(f"network error: {e.reason}")
+
+    try:
+        return json.loads(body)
+    except json.JSONDecodeError:
+        die(f"response was not JSON: {body[:200]!r}")
+
+
+# ------------------------------------------------------------------ storage
+
+
+def connect() -> sqlite3.Connection:
+    LEDGER_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    existed = LEDGER.exists()
+    conn = sqlite3.connect(LEDGER)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA foreign_keys=ON")
+    conn.executescript(SCHEMA)
+    have = {r["name"] for r in conn.execute("PRAGMA table_info(accounts)")}
+    if "conn_id" not in have:
+        conn.execute("ALTER TABLE accounts ADD COLUMN conn_id TEXT")
+    meta_cols = {r["name"] for r in conn.execute("PRAGMA table_info(account_meta)")}
+    if meta_cols and "owner" not in meta_cols:
+        conn.execute("ALTER TABLE account_meta ADD COLUMN owner TEXT")
+    rule_cols = {r["name"] for r in conn.execute("PRAGMA table_info(payee_rules)")}
+    if rule_cols and "label" not in rule_cols:
+        conn.execute("ALTER TABLE payee_rules ADD COLUMN label TEXT")
+    tag_cols = {r["name"] for r in conn.execute("PRAGMA table_info(txn_tags)")}
+    if tag_cols:
+        for col in ("owner", "category"):
+            if col not in tag_cols:
+                conn.execute(f"ALTER TABLE txn_tags ADD COLUMN {col} TEXT")
+        if "need_share" not in tag_cols:
+            conn.execute("ALTER TABLE txn_tags ADD COLUMN need_share REAL")
+    conn.commit()
+    if not existed:
+        os.chmod(LEDGER, 0o600)
+    return conn
+
+
+def resolve_errors(payload: dict) -> list:
+    """The live bridge sends `errlist`; the published spec says `errors`."""
+    for key in ("errlist", "errors"):
+        val = payload.get(key)
+        if val:
+            return val
+    return []
+
+
+def store(conn: sqlite3.Connection, payload: dict, kind: str,
+          window: tuple[int | None, int | None]) -> dict:
+    ts = now()
+    accounts = payload.get("accounts") or []
+    errors = resolve_errors(payload)
+
+    cur = conn.cursor()
+    for c in payload.get("connections") or []:
+        cid = c.get("conn_id")
+        if not cid:
+            continue
+        cur.execute(
+            """
+            INSERT INTO connections (conn_id, name, org_id, org_name, org_url,
+                                     first_seen, last_seen)
+            VALUES (?,?,?,?,?,?,?)
+            ON CONFLICT(conn_id) DO UPDATE SET
+                name=excluded.name, org_id=excluded.org_id,
+                org_name=excluded.org_name, org_url=excluded.org_url,
+                last_seen=excluded.last_seen
+            """,
+            (cid, c.get("name"), c.get("org_id"), c.get("org_name"),
+             c.get("org_url"), ts, ts),
+        )
+
+    cur.execute(
+        "INSERT INTO sync_log (started_at, kind, window_start, window_end) VALUES (?,?,?,?)",
+        (ts, kind, window[0], window[1]),
+    )
+    sync_id = cur.lastrowid
+
+    stats = {"accounts": 0, "txn_new": 0, "txn_upd": 0, "holdings": 0}
+
+    for acct in accounts:
+        aid = acct.get("id")
+        if not aid:
+            continue
+        org = acct.get("org") or {}
+        known = {
+            "id", "org", "conn_id", "name", "currency", "balance",
+            "available-balance", "balance-date", "transactions", "holdings",
+        }
+        extra = {k: v for k, v in acct.items() if k not in known}
+
+        cur.execute(
+            """
+            INSERT INTO accounts (id, conn_id, org_id, org_name, org_domain, name,
+                                  currency, balance, available_balance, balance_date,
+                                  extra_json, first_seen, last_seen)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(id) DO UPDATE SET
+                conn_id=excluded.conn_id, org_id=excluded.org_id,
+                org_name=excluded.org_name,
+                org_domain=excluded.org_domain, name=excluded.name,
+                currency=excluded.currency, balance=excluded.balance,
+                available_balance=excluded.available_balance,
+                balance_date=excluded.balance_date, extra_json=excluded.extra_json,
+                last_seen=excluded.last_seen
+            """,
+            (
+                aid, acct.get("conn_id"), org.get("id"), org.get("name"),
+                org.get("domain"),
+                acct.get("name"), acct.get("currency"), acct.get("balance"),
+                acct.get("available-balance"), acct.get("balance-date"),
+                json.dumps(extra) if extra else None, ts, ts,
+            ),
+        )
+        stats["accounts"] += 1
+
+        bdate = acct.get("balance-date")
+        if bdate:
+            cur.execute(
+                """
+                INSERT INTO balance_history (account_id, balance_date, balance,
+                                             available_balance, recorded_at)
+                VALUES (?,?,?,?,?)
+                ON CONFLICT(account_id, balance_date) DO UPDATE SET
+                    balance=excluded.balance,
+                    available_balance=excluded.available_balance
+                """,
+                (aid, bdate, acct.get("balance"), acct.get("available-balance"), ts),
+            )
+
+        for txn in acct.get("transactions") or []:
+            tid = txn.get("id")
+            if not tid:
+                continue
+            tknown = {"id", "posted", "transacted_at", "amount", "description",
+                      "payee", "memo", "pending"}
+            textra = {k: v for k, v in txn.items() if k not in tknown}
+            cur.execute("SELECT 1 FROM transactions WHERE id=?", (tid,))
+            is_new = cur.fetchone() is None
+            cur.execute(
+                """
+                INSERT INTO transactions (id, account_id, posted, transacted_at, amount,
+                                          description, payee, memo, pending, extra_json,
+                                          first_seen, last_seen)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(id) DO UPDATE SET
+                    posted=excluded.posted, transacted_at=excluded.transacted_at,
+                    amount=excluded.amount, description=excluded.description,
+                    payee=excluded.payee, memo=excluded.memo,
+                    pending=excluded.pending, extra_json=excluded.extra_json,
+                    last_seen=excluded.last_seen
+                """,
+                (
+                    tid, aid, txn.get("posted"), txn.get("transacted_at"),
+                    txn.get("amount"), txn.get("description"), txn.get("payee"),
+                    txn.get("memo"), 1 if txn.get("pending") else 0,
+                    json.dumps(textra) if textra else None, ts, ts,
+                ),
+            )
+            if is_new:
+                stats["txn_new"] += 1
+            else:
+                stats["txn_upd"] += 1
+
+        snapshot_day = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d")
+        for h in acct.get("holdings") or []:
+            hid = h.get("id")
+            if not hid:
+                continue
+            cur.execute(
+                """
+                INSERT INTO holdings (account_id, holding_id, snapshot_day, created,
+                                      symbol, description, shares, market_value,
+                                      cost_basis, purchase_price, currency, recorded_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(account_id, holding_id, snapshot_day) DO UPDATE SET
+                    shares=excluded.shares, market_value=excluded.market_value,
+                    cost_basis=excluded.cost_basis, purchase_price=excluded.purchase_price,
+                    recorded_at=excluded.recorded_at
+                """,
+                (
+                    aid, hid, snapshot_day, h.get("created"), h.get("symbol"),
+                    h.get("description"), h.get("shares"), h.get("market_value"),
+                    h.get("cost_basis"), h.get("purchase_price"),
+                    h.get("currency") or acct.get("currency"), ts,
+                ),
+            )
+            stats["holdings"] += 1
+
+    cur.execute(
+        """
+        UPDATE sync_log SET finished_at=?, ok=?, accounts_seen=?, txns_new=?,
+                            txns_updated=?, holdings_seen=?, errors_json=?
+        WHERE id=?
+        """,
+        (
+            now(), 0 if errors else 1, stats["accounts"], stats["txn_new"],
+            stats["txn_upd"], stats["holdings"],
+            json.dumps(errors) if errors else None, sync_id,
+        ),
+    )
+    conn.commit()
+    stats["errors"] = errors
+    return stats
+
+
+def requests_today(conn: sqlite3.Connection) -> int:
+    midnight = int(datetime.now().replace(hour=0, minute=0, second=0,
+                                          microsecond=0).timestamp())
+    row = conn.execute(
+        "SELECT COUNT(*) AS n FROM sync_log WHERE started_at >= ?", (midnight,)
+    ).fetchone()
+    return row["n"] if row else 0
+
+
+# ----------------------------------------------------------------- commands
+
+
+# Synced and manual accounts in one shape. `source` distinguishes them;
+# `category` prefers an explicit override, else the stored/heuristic value.
+ACCOUNT_VIEW = """
+SELECT a.id            AS id,
+       COALESCE(NULLIF(c.org_name,''), NULLIF(c.name,''),
+                NULLIF(a.org_name,''), NULLIF(a.org_domain,''), '?') AS institution,
+       a.name          AS name,
+       a.balance       AS balance,
+       a.currency      AS currency,
+       a.balance_date  AS as_of,
+       m.category      AS category_override,
+       m.owner         AS owner_override,
+       'synced'        AS source,
+       NULL            AS note
+FROM accounts a
+LEFT JOIN connections c  ON c.conn_id = a.conn_id
+LEFT JOIN account_meta m ON m.account_id = a.id
+UNION ALL
+SELECT ma.id, COALESCE(NULLIF(ma.institution,''),'(manual)'), ma.name, ma.balance,
+       ma.currency, ma.as_of, ma.category, mm.owner, 'manual', ma.note
+FROM manual_accounts ma
+LEFT JOIN account_meta mm ON mm.account_id = ma.id
+"""
+
+
+def load_accounts(conn) -> list[dict]:
+    """Every account, synced and manual, with a resolved category."""
+    out = []
+    for r in conn.execute(ACCOUNT_VIEW):
+        d = dict(r)
+        d["category"] = d["category_override"] or categorize(d["name"], d["balance"])
+        d["owner"] = d["owner_override"] or owner_of(d["name"], d["category"])
+        d["amount"] = dec(d["balance"])
+        out.append(d)
+    out.sort(key=lambda d: (CATEGORIES.index(d["category"])
+                            if d["category"] in CATEGORIES else 99,
+                            d["institution"] or "", d["name"] or ""))
+    return out
+
+
+def report(stats: dict, label: str) -> None:
+    print(
+        f"{label}: {stats['accounts']} accounts, "
+        f"{stats['txn_new']} new / {stats['txn_upd']} updated transactions, "
+        f"{stats['holdings']} holdings"
+    )
+    for err in stats.get("errors") or []:
+        print(f"  ! {err}", file=sys.stderr)
+
+
+def cmd_sync(args) -> int:
+    conn = connect()
+    used = requests_today(conn)
+    if used >= DAILY_REQUEST_BUDGET:
+        die(f"daily request budget spent ({used}/{DAILY_REQUEST_BUDGET}) — try tomorrow")
+    end = now()
+    start = end - args.days * 86400
+    payload = fetch_accounts(start, end)
+    stats = store(conn, payload, "sync", (start, end))
+    report(stats, f"sync ({args.days}d)")
+    try:
+        snapshot_sheet(conn)
+        maybe_monthly_chart(conn)
+    except Exception as exc:  # the ledger update must never fail on the sheet
+        print(f"  ! sheet snapshot/chart: {exc}", file=sys.stderr)
+    return 1 if stats.get("errors") else 0
+
+
+def cmd_backfill(args) -> int:
+    conn = connect()
+    used = requests_today(conn)
+    windows = []
+    end = now()
+    horizon = end - int(args.years * 365.25 * 86400)
+    while end > horizon:
+        start = max(end - WINDOW_DAYS * 86400, horizon)
+        windows.append((start, end))
+        end = start
+
+    budget_left = DAILY_REQUEST_BUDGET - used
+    if len(windows) > budget_left:
+        die(
+            f"backfill needs {len(windows)} requests; only {budget_left} left in today's "
+            f"budget of {DAILY_REQUEST_BUDGET}.\n"
+            f"        Reduce --years (each 90 days = 1 request) or resume tomorrow."
+        )
+
+    print(f"backfilling {args.years}y in {len(windows)} windows of {WINDOW_DAYS}d")
+    failed = 0
+    for i, (start, stop) in enumerate(windows, 1):
+        payload = fetch_accounts(start, stop, pending=False)
+        stats = store(conn, payload, "backfill", (start, stop))
+        report(stats, f"  [{i}/{len(windows)}] {fmt_day(start)}..{fmt_day(stop)}")
+        if stats.get("errors"):
+            failed += 1
+        if i < len(windows):
+            time.sleep(2)
+    return 1 if failed else 0
+
+
+def cmd_status(args) -> int:
+    conn = connect()
+    rows = load_accounts(conn)
+    if not rows:
+        print("No accounts yet. Run: purser sync")
+        return 0
+
+    synced_stale = now() - 3 * 86400
+
+    by_cat: dict[str, list] = {}
+    for r in rows:
+        by_cat.setdefault(r["category"], []).append(r)
+
+    total = Decimal(0)
+    print(f"{'INSTITUTION':<22} {'ACCOUNT':<32} {'BALANCE':>16}  AS OF")
+    for cat in CATEGORIES:
+        group = by_cat.get(cat)
+        if not group:
+            continue
+        subtotal = sum((r["amount"] for r in group), Decimal(0))
+        total += subtotal
+        print(f"\n  {cat.replace('_',' ').upper()}   ({fmt_money(subtotal)})")
+        for r in group:
+            # Manual entries are hand-maintained on purpose; they do not nag.
+            flag = ("" if r["source"] == "manual"
+                    else ("  ! stale" if (r["as_of"] or 0) < synced_stale else ""))
+            tag = " [manual]" if r["source"] == "manual" else ""
+            print(
+                f"{(r['institution'] or '?')[:22]:<22} "
+                f"{((r['name'] or '?') + tag)[:32]:<32} "
+                f"{fmt_money(r['balance'], r['currency'] or 'USD'):>16}  "
+                f"{fmt_day(r['as_of'])}{flag}"
+            )
+
+    assets = sum((r["amount"] for r in rows if r["amount"] > 0), Decimal(0))
+    debts = sum((r["amount"] for r in rows if r["amount"] < 0), Decimal(0))
+
+    by_owner: dict[str, Decimal] = {}
+    for r in rows:
+        by_owner[r["owner"]] = by_owner.get(r["owner"], Decimal(0)) + r["amount"]
+
+    # Spendable means his, and actually his: payroll float and company funds
+    # are neither. Joint balances are shown but not silently claimed in full.
+    liquid = sum((r["amount"] for r in rows
+                  if r["category"] in ("cash", "investment")
+                  and r["owner"] == "personal"), Decimal(0))
+    joint_liquid = sum((r["amount"] for r in rows
+                        if r["category"] in ("cash", "investment")
+                        and r["owner"] == "joint_spouse"), Decimal(0))
+
+    print("\n" + "-" * 90)
+    print(f"{'Assets':<55} {fmt_money(assets):>16}")
+    print(f"{'Liabilities':<55} {fmt_money(debts):>16}")
+    print(f"{'NET WORTH (all accounts, undifferentiated)':<55} {fmt_money(total):>16}")
+    print("\nBy whose money it is:")
+    for o in OWNERS:
+        if o in by_owner:
+            print(f"  {o:<53} {fmt_money(by_owner[o]):>16}")
+    print(f"\n{'Liquid and personal (cash + taxable investments)':<55} {fmt_money(liquid):>16}")
+    if joint_liquid:
+        print(f"{'  joint with spouse, not all yours':<55} {fmt_money(joint_liquid):>16}")
+
+    last = conn.execute(
+        "SELECT * FROM sync_log WHERE finished_at IS NOT NULL ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    if last:
+        state = "ok" if last["ok"] else "WITH ERRORS"
+        print(f"\nLast sync: {fmt_ts(last['finished_at'])} ({state}), "
+              f"{requests_today(conn)}/{DAILY_REQUEST_BUDGET} requests used today")
+        if last["errors_json"]:
+            for err in json.loads(last["errors_json"]):
+                print(f"  ! {err}", file=sys.stderr)
+    return 0
+
+
+TRANSFER_WINDOW = 4 * 86400
+
+
+def transfer_ids(conn, since: int, until: int,
+                 accounts: set[str] | None = None) -> set[str]:
+    """Ids of transactions that are internal movement, not spending.
+
+    A debit in one account matched by a credit of the same magnitude in a
+    DIFFERENT account within a few days is a transfer or a card payment —
+    the money never left. Counting those as spend double-counts: the real
+    outflow was the card charge, or nothing at all.
+
+    Pairing is greedy on the SMALLEST time gap across all candidate pairs,
+    not in date order. Order-dependent matching lets a later unrelated debit
+    of the same magnitude consume a credit that belonged to a closer
+    transfer, which both hides a real transfer and invents a fake one.
+    """
+    rows = conn.execute(
+        """SELECT id, account_id, amount, posted FROM transactions
+           WHERE posted >= ? AND posted < ? ORDER BY posted""",
+        (since - TRANSFER_WINDOW, until + TRANSFER_WINDOW)).fetchall()
+
+    debits: dict[str, list] = {}
+    credits: dict[str, list] = {}
+    for r in rows:
+        if accounts is not None and r["account_id"] not in accounts:
+            continue
+        amt = dec(r["amount"])
+        if amt == 0:
+            continue
+        (credits if amt > 0 else debits).setdefault(str(abs(amt)), []).append(r)
+
+    pairs = []
+    for mag, ds in debits.items():
+        for d in ds:
+            for c in credits.get(mag, []):
+                if c["account_id"] == d["account_id"]:
+                    continue
+                gap = abs((c["posted"] or 0) - (d["posted"] or 0))
+                if gap <= TRANSFER_WINDOW:
+                    pairs.append((gap, d["id"], c["id"]))
+
+    pairs.sort(key=lambda t: (t[0], t[1], t[2]))
+    used: set[str] = set()
+    for _gap, did, cid in pairs:
+        if did not in used and cid not in used:
+            used.add(did)
+            used.add(cid)
+    return used
+
+
+# How long an account of each kind may reasonably go quiet before silence
+# is worth mentioning. Used only where there is too little history to infer
+# the account's own rhythm.
+QUIET_FLOOR_DAYS = {
+    "cash": 20, "credit": 20, "loan": 45,
+    "retirement": 120, "investment": 120,
+}
+
+
+def feed_health(conn) -> tuple[list[dict], list[dict]]:
+    """(stalled, quiet) — two different claims, deliberately not merged.
+
+    `balance_date` is the wrong signal on its own: MX refreshes it daily even
+    when no transactions are flowing, so a broken feed shows a fresh balance
+    and months-old transactions while looking perfectly healthy.
+
+    STALLED means an account with enough history to have a known rhythm has
+    broken it — strong evidence something is wrong.
+
+    QUIET means an account has too little history to have a rhythm and has
+    been silent past what its category would suggest. Weak evidence: it may
+    simply be dormant. Reported separately, with the balance, so the reader
+    can tell dormant from broken. Judging these by cadence is circular — a
+    dead feed produces almost no transactions, so requiring a rich history
+    blinds the check exactly where it is needed.
+    """
+    stalled, quiet = [], []
+    ts = now()
+    accounts = {a["id"]: a for a in conn.execute("""
+        SELECT a.id, a.name, a.balance, a.currency,
+               COALESCE(NULLIF(c.org_name,''), a.org_name, '?') inst,
+               m.category ovr
+        FROM accounts a
+        LEFT JOIN connections c ON c.conn_id=a.conn_id
+        LEFT JOIN account_meta m ON m.account_id=a.id""")}
+
+    for aid, a in accounts.items():
+        posts = [r[0] for r in conn.execute(
+            """SELECT DISTINCT posted FROM transactions
+               WHERE account_id=? AND posted>0 ORDER BY posted""", (aid,))]
+        cat = a["ovr"] or categorize(a["name"], a["balance"])
+        base = {"institution": a["inst"], "name": a["name"], "category": cat}
+
+        if not posts:
+            quiet.append({**base, "days_silent": None,
+                          "balance": a["balance"], "reason": "no transactions on record"})
+            continue
+
+        silent = (ts - posts[-1]) / 86400
+        if len(posts) >= 6:
+            gaps = sorted((posts[i + 1] - posts[i]) for i in range(len(posts) - 1))
+            median_gap = gaps[len(gaps) // 2] / 86400 or 1
+            if silent > max(3 * median_gap, 14):
+                stalled.append({**base, "days_silent": round(silent),
+                                "typical_gap_days": round(median_gap, 1),
+                                "last_transaction": fmt_day(posts[-1])})
+            continue
+
+        floor = QUIET_FLOOR_DAYS.get(cat)
+        if floor and silent > floor:
+            quiet.append({**base, "days_silent": round(silent),
+                          "balance": a["balance"],
+                          "last_transaction": fmt_day(posts[-1]),
+                          "reason": f"only {len(posts)} transactions on record"})
+
+    stalled.sort(key=lambda d: -d["days_silent"])
+    quiet.sort(key=lambda d: -(d["days_silent"] or 0))
+    return stalled, quiet
+
+
+def build_digest(conn) -> dict:
+    """Every number in the report, computed here in SQL.
+
+    The commentary layer is an LLM and must never do arithmetic on money;
+    it receives this dict and writes prose about it. Nothing downstream
+    recalculates a figure.
+    """
+    rows = load_accounts(conn)
+    ts = now()
+
+    cats: dict[str, Decimal] = {}
+    for r in rows:
+        cats[r["category"]] = cats.get(r["category"], Decimal(0)) + r["amount"]
+
+    total = sum((r["amount"] for r in rows), Decimal(0))
+    liquid = sum((r["amount"] for r in rows
+                  if r["category"] in ("cash", "investment")
+                  and r["owner"] == "personal"), Decimal(0))
+    by_owner: dict[str, Decimal] = {}
+    for r in rows:
+        by_owner[r["owner"]] = by_owner.get(r["owner"], Decimal(0)) + r["amount"]
+
+    xfers = transfer_ids(conn, ts - 14 * 86400, ts)
+
+    def spend(since: int, until: int) -> Decimal:
+        rows_ = conn.execute(
+            """SELECT id, amount FROM transactions
+               WHERE posted >= ? AND posted < ? AND CAST(amount AS REAL) < 0""",
+            (since, until)).fetchall()
+        return sum((dec(r["amount"]) for r in rows_ if r["id"] not in xfers), Decimal(0))
+
+    week, prior = spend(ts - 7 * 86400, ts), spend(ts - 14 * 86400, ts - 7 * 86400)
+
+    top = [dict(r) for r in conn.execute(
+        """SELECT t.id, t.description, t.payee, t.amount, t.posted,
+                  COALESCE(NULLIF(c.org_name,''), a.name) inst, a.name acct
+           FROM transactions t JOIN accounts a ON a.id=t.account_id
+           LEFT JOIN connections c ON c.conn_id=a.conn_id
+           WHERE t.posted >= ? AND CAST(t.amount AS REAL) < 0
+           ORDER BY CAST(t.amount AS REAL) ASC LIMIT 40""",
+        (ts - 7 * 86400,))]
+    top = [t for t in top if t["id"] not in xfers][:8]
+
+    # Net worth this far back, from recorded balance history (synced only).
+    def net_at(days: int):
+        row = conn.execute(
+            """SELECT COALESCE(SUM(CAST(b.balance AS REAL)),0) s FROM balance_history b
+               JOIN (SELECT account_id, MAX(balance_date) bd FROM balance_history
+                     WHERE balance_date <= ? GROUP BY account_id) x
+                 ON x.account_id=b.account_id AND x.bd=b.balance_date""",
+            (ts - days * 86400,)).fetchone()
+        return Decimal(str(round(row["s"], 2))) if row and row["s"] else None
+
+    synced_now = sum((r["amount"] for r in rows if r["source"] == "synced"), Decimal(0))
+
+    stalled_feeds, quiet_accounts = feed_health(conn)
+
+    last = conn.execute(
+        "SELECT * FROM sync_log WHERE finished_at IS NOT NULL ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    stale = [
+        {"institution": r["institution"], "name": r["name"], "as_of": fmt_day(r["as_of"])}
+        for r in rows
+        if r["source"] == "synced" and (r["as_of"] or 0) < ts - 3 * 86400
+    ]
+
+    return {
+        "generated": fmt_ts(ts),
+        "net_worth": str(total),
+        "liquid": str(liquid),
+        "assets": str(sum((r["amount"] for r in rows if r["amount"] > 0), Decimal(0))),
+        "liabilities": str(sum((r["amount"] for r in rows if r["amount"] < 0), Decimal(0))),
+        "by_category": {k: str(v) for k, v in sorted(cats.items())},
+        "by_owner": {k: str(v) for k, v in sorted(by_owner.items())},
+        "liquid_note": "liquid counts only personal cash/investments; "
+                       "business, custodial and joint balances are excluded",
+        "synced_net_now": str(synced_now),
+        "synced_net_7d_ago": str(net_at(7)) if net_at(7) is not None else None,
+        "synced_net_30d_ago": str(net_at(30)) if net_at(30) is not None else None,
+        "transfers_excluded_7d": len(xfers),
+        "spend_last_7d": str(abs(week)),
+        "spend_prior_7d": str(abs(prior)),
+        "top_charges_7d": [
+            {"desc": (t["payee"] or t["description"] or "?").strip(),
+             "amount": t["amount"], "account": t["acct"], "on": fmt_day(t["posted"])}
+            for t in top
+        ],
+        "stale_connections": stale,
+        "stalled_feeds": stalled_feeds,
+        "quiet_accounts": quiet_accounts,
+        "last_sync": fmt_ts(last["finished_at"]) if last else None,
+        "last_sync_ok": bool(last["ok"]) if last else None,
+        "last_sync_errors": json.loads(last["errors_json"])
+                            if last and last["errors_json"] else [],
+        "account_count": len(rows),
+    }
+
+
+def cmd_digest(args) -> int:
+    conn = connect()
+    d = build_digest(conn)
+    if args.json:
+        print(json.dumps(d, indent=2))
+        return 0
+    print(f"Net worth {fmt_money(d['net_worth'])}   "
+          f"liquid {fmt_money(d['liquid'])}   ({d['account_count']} accounts)")
+    for k, v in d["by_category"].items():
+        print(f"  {k:<14} {fmt_money(v):>18}")
+    print(f"\nSpend last 7d {fmt_money(d['spend_last_7d'])} "
+          f"(prior 7d {fmt_money(d['spend_prior_7d'])})")
+    for t in d["top_charges_7d"]:
+        print(f"  {t['on']}  {fmt_money(t['amount']):>12}  {t['desc'][:40]}")
+    if d["stale_connections"]:
+        print("\nStale balances:")
+        for sc in d["stale_connections"]:
+            print(f"  ! {sc['institution']} / {sc['name']} (last {sc['as_of']})")
+    if d["quiet_accounts"]:
+        print("\nQuiet accounts (may just be dormant):")
+        for q in d["quiet_accounts"]:
+            age = f"silent {q['days_silent']}d, " if q["days_silent"] else ""
+            print(f"  - {q['institution']} / {q['name']}: {age}{q['reason']}"
+                  f"{'' if q.get('balance') is None else ', balance ' + fmt_money(q['balance'])}")
+    if d["stalled_feeds"]:
+        print("\nStalled transaction feeds (balance still refreshing):")
+        for sf in d["stalled_feeds"]:
+            print(f"  ! {sf['institution']} / {sf['name']}: silent {sf['days_silent']}d, "
+                  f"normally every ~{sf['typical_gap_days']}d "
+                  f"(last {sf['last_transaction']})")
+    for e in d["last_sync_errors"]:
+        print(f"  ! {e}")
+    return 0
+
+
+def load_rules(conn) -> list[tuple]:
+    """Payee overrides, longest pattern first so the most specific rule wins."""
+    rows = conn.execute("SELECT pattern, owner, category FROM payee_rules").fetchall()
+    return sorted(((r["pattern"].lower(), r["owner"], r["category"]) for r in rows),
+                  key=lambda t: -len(t[0]))
+
+
+def apply_rules(rules, payee: str, owner: str, category: str) -> tuple[str, str]:
+    low = (payee or "").lower()
+    for pat, o, c in rules:
+        if pat in low:
+            return (o or owner), (c or category)
+    return owner, category
+
+
+# Payees whose feed text names no merchant. Everything else already says what
+# it was; these are the ones only Brandon can resolve.
+OPAQUE = ("paypal", "check ", "sent crypto", "atm withdrawal", "daily cash adjustment",
+          "cash withdrawal", "zelle", "venmo", "wire transfer", "counter debit")
+
+
+def is_opaque(payee: str, description: str) -> bool:
+    """True when nothing in the feed names an actual merchant.
+
+    A PayPal line usually DOES name one -- "PAYPAL *STEAM GAMES" -- and is not
+    opaque. Only the bare instant-transfer form, where the description adds no
+    merchant, needs a human.
+    """
+    p = (payee or "").strip().lower()
+    d = (description or "").strip().lower()
+    if p.startswith("paypal") or "paypal" in p:
+        # "PAYPAL *MERCHANT" resolves; "PAYPAL DES:INST XFER" does not.
+        return "*" not in d or "inst xfer" in d or "iat paypal" in d
+    return any(k in p or k in d for k in OPAQUE if k != "paypal")
+
+
+def resolve_label(conn, txn_id: str, payee: str, rules_labels) -> str | None:
+    row = conn.execute("SELECT label FROM txn_tags WHERE txn_id=?", (txn_id,)).fetchone()
+    if row:
+        return row["label"]
+    low = (payee or "").lower()
+    for pat, lab in rules_labels:
+        if pat in low:
+            return lab
+    return None
+
+
+def cmd_tag(args) -> int:
+    conn = connect()
+
+    if args.action == "set":
+        conn.execute(
+            """INSERT INTO txn_tags (txn_id, label, note, owner, category, need_share,
+                                     updated_at)
+               VALUES (?,?,?,?,?,?,?)
+               ON CONFLICT(txn_id) DO UPDATE SET label=excluded.label,
+                   note=excluded.note, owner=excluded.owner,
+                   category=excluded.category, need_share=excluded.need_share,
+                   updated_at=excluded.updated_at""",
+            (args.txn_id, args.label, args.note, args.owner, args.category,
+             args.need_share, now()))
+        conn.commit()
+        share = "" if args.need_share is None else f"  (need share {args.need_share:g})"
+        print(f"{args.txn_id} -> {args.label}{share}")
+        return 0
+
+    if args.action == "rm":
+        cur = conn.execute("DELETE FROM txn_tags WHERE txn_id=?", (args.txn_id,))
+        conn.commit()
+        print(f"removed {cur.rowcount} tag")
+        return 0 if cur.rowcount else 1
+
+    if args.action == "list":
+        rows = conn.execute(
+            """SELECT g.txn_id, g.label, g.note, t.posted, t.amount, t.payee
+               FROM txn_tags g LEFT JOIN transactions t ON t.id=g.txn_id
+               ORDER BY t.posted DESC""").fetchall()
+        if not rows:
+            print("No transaction tags yet. Start with: purser tag export <file>")
+            return 0
+        for r in rows:
+            print(f"{fmt_day(r['posted'])}  {fmt_money(r['amount']):>12}  "
+                  f"{(r['payee'] or '?')[:24]:<24} -> {r['label']}"
+                  f"{'  # ' + r['note'] if r['note'] else ''}")
+        return 0
+
+    if args.action == "export":
+        start = now() - args.days * 86400
+        rows = conn.execute(
+            """SELECT t.id, t.posted, t.amount, t.payee, t.description, a.name acct
+               FROM transactions t JOIN accounts a ON a.id=t.account_id
+               WHERE t.posted >= ? AND CAST(t.amount AS REAL) < 0
+               ORDER BY t.posted""", (start,)).fetchall()
+        pend = [r for r in rows
+                if is_opaque(r["payee"], r["description"])
+                and (args.all or not conn.execute(
+                    "SELECT 1 FROM txn_tags WHERE txn_id=?", (r["id"],)).fetchone())]
+        out = Path(args.file).expanduser()
+        with out.open("w") as fh:
+            fh.write("# purser tag worksheet — fill in the LABEL column, then:\n")
+            fh.write(f"#   purser tag import {out}\n")
+            fh.write("# Tab-separated. Leave LABEL blank to skip a row. "
+                     "Lines starting with # are ignored.\n")
+            fh.write("# LABEL\tDATE\tAMOUNT\tPAYEE\tDESCRIPTION\tACCOUNT\tTXN_ID\n")
+            for r in pend:
+                fh.write("\t".join(["", fmt_day(r["posted"]), str(r["amount"]),
+                                    (r["payee"] or "").replace("\t", " "),
+                                    (r["description"] or "").replace("\t", " "),
+                                    r["acct"], r["id"]]) + "\n")
+        print(f"wrote {len(pend)} untagged opaque transactions to {out}")
+        print("Fill in the first column, then: purser tag import " + str(out))
+        return 0
+
+    if args.action == "import":
+        src = Path(args.file).expanduser()
+        if not src.exists():
+            die(f"no such file: {src}")
+        n = 0
+        shares_mode = False
+        for ln, line in enumerate(src.read_text().splitlines(), 1):
+            if line.startswith("# NEED_SHARE\t"):
+                shares_mode = True
+            if not line.strip() or line.lstrip().startswith("#") or line.startswith("```"):
+                continue
+            parts = line.split("\t")
+            if shares_mode:
+                # NEED_SHARE  LABEL  DATE  AMOUNT  PAYEE  BUCKET  ACCOUNT  TXN_ID  NOTE
+                if len(parts) < 8:
+                    print(f"  line {ln}: expected 8+ tab-separated fields, got {len(parts)}",
+                          file=sys.stderr)
+                    continue
+                share_s, label, txn_id = parts[0].strip(), parts[1].strip(), parts[7].strip()
+                note = parts[8].strip() if len(parts) > 8 else None
+                if not share_s and not label:
+                    continue
+                share = None
+                if share_s:
+                    try:
+                        share = max(0.0, min(1.0, float(share_s)))
+                    except ValueError:
+                        print(f"  line {ln}: NEED_SHARE must be a number 0..1, got {share_s!r}",
+                              file=sys.stderr)
+                        continue
+                if not conn.execute("SELECT 1 FROM transactions WHERE id=?", (txn_id,)).fetchone():
+                    print(f"  line {ln}: unknown transaction {txn_id}", file=sys.stderr)
+                    continue
+                row = conn.execute("SELECT label FROM txn_tags WHERE txn_id=?", (txn_id,)).fetchone()
+                lab = label or (row["label"] if row else None) or "Unlabelled"
+                conn.execute(
+                    """INSERT INTO txn_tags (txn_id, label, note, need_share, updated_at)
+                       VALUES (?,?,?,?,?)
+                       ON CONFLICT(txn_id) DO UPDATE SET label=excluded.label,
+                           note=COALESCE(excluded.note, txn_tags.note),
+                           need_share=excluded.need_share, updated_at=excluded.updated_at""",
+                    (txn_id, lab, note or None, share, now()))
+                n += 1
+                continue
+            if len(parts) < 7:
+                print(f"  line {ln}: expected 7 tab-separated fields, got {len(parts)}",
+                      file=sys.stderr)
+                continue
+            label, txn_id = parts[0].strip(), parts[6].strip()
+            if not label:
+                continue
+            if not conn.execute("SELECT 1 FROM transactions WHERE id=?", (txn_id,)).fetchone():
+                print(f"  line {ln}: unknown transaction {txn_id}", file=sys.stderr)
+                continue
+            conn.execute(
+                """INSERT INTO txn_tags (txn_id, label, updated_at) VALUES (?,?,?)
+                   ON CONFLICT(txn_id) DO UPDATE SET label=excluded.label,
+                       updated_at=excluded.updated_at""", (txn_id, label, now()))
+            n += 1
+        conn.commit()
+        print(f"tagged {n} transactions")
+        return 0
+    return 1
+
+
+def cmd_rule(args) -> int:
+    conn = connect()
+    if args.action == "list":
+        rows = conn.execute("SELECT * FROM payee_rules ORDER BY pattern").fetchall()
+        if not rows:
+            print("No payee rules. Add one with: purser rule set <pattern> --owner ...")
+            return 0
+        for r in rows:
+            bits = [b for b in (r["owner"], r["category"], r["label"]) if b]
+            print(f"{r['pattern']:<30} -> {', '.join(bits)}"
+                  f"{'   # ' + r['note'] if r['note'] else ''}")
+        return 0
+    if args.action == "rm":
+        cur = conn.execute("DELETE FROM payee_rules WHERE pattern=?", (args.pattern,))
+        conn.commit()
+        print(f"removed {cur.rowcount} rule")
+        return 0 if cur.rowcount else 1
+    if not args.owner and not args.category and not args.label:
+        die("give --owner, --category and/or --label")
+    conn.execute(
+        """INSERT INTO payee_rules (pattern, owner, category, label, note, updated_at)
+           VALUES (?,?,?,?,?,?)
+           ON CONFLICT(pattern) DO UPDATE SET owner=excluded.owner,
+               category=excluded.category, label=excluded.label, note=excluded.note,
+               updated_at=excluded.updated_at""",
+        (args.pattern, args.owner, args.category, args.label, args.note, now()))
+    conn.commit()
+    bits = [b for b in (args.owner, args.category, args.label) if b]
+    print(f"{args.pattern} -> {', '.join(bits)}")
+    return 0
+
+
+
+# ---------------------------------------------------------------------------
+# Spend report: income vs outlays by period, outlays by bucket.
+#
+# Income is only what arrives from outside the household: Meta payroll,
+# Nicole's deposits into the joint account, and Schwab. Spending is every
+# card charge and every direct debit that is not a movement between Brandon's
+# own accounts and not a card payment (the charge was already counted).
+# Transfers between his accounts are invisible; they are never reported as
+# funding anything.
+#
+# Every outlay resolves to a label (transaction tag > payee rule > nothing),
+# the label to a bucket, and the bucket to a need rank. A tag may carry a
+# need_share in [0, 1]: that fraction stays in its bucket as need, the rest is
+# reported as Excess. Brandon sets shares case by case; there is no formula.
+# An inflow carrying a tag is a refund or reimbursement into that label's
+# bucket, not income.
+
+UNRESOLVED = "Unresolved"
+EXCESS = "Excess"
+
+INCOME_PATTERNS = (
+    ("work",   lambda d: "meta" in d and "payroll" in d),
+    ("nicole", lambda d: "zelle" in d and "nicole" in d),
+    ("schwab", lambda d: "schwab" in d),
+)
+CARD_CREDIT_IS_PAYMENT = ("payment", "pymt", "thank", "recurring from")
+
+
+def load_rules_text(conn) -> list[tuple[str, str]]:
+    """(pattern, label) longest pattern first, matched on payee + description."""
+    rows = conn.execute(
+        "SELECT pattern, label FROM payee_rules WHERE label IS NOT NULL").fetchall()
+    return sorted(((r["pattern"].lower(), r["label"]) for r in rows),
+                  key=lambda t: -len(t[0]))
+
+
+def load_buckets(conn) -> dict[str, int]:
+    return {r["bucket"]: r["need_rank"]
+            for r in conn.execute("SELECT bucket, need_rank FROM buckets")}
+
+
+def load_labels(conn) -> dict[str, str]:
+    return {r["label"]: r["bucket"] for r in conn.execute("SELECT label, bucket FROM labels")}
+
+
+def spend_rows(conn, since: int, until: int) -> list[dict]:
+    """Every classified transaction in [since, until) with its bucket.
+
+    kind: income:<source> | income:other | spend | refund | excluded
+    amount is positive for spend, positive for income, negative for refund.
+    """
+    accts = {a["id"]: a for a in load_accounts(conn)}
+    flow_ids = {aid for aid, a in accts.items() if a["category"] in ("cash", "credit")}
+    moved = transfer_ids(conn, since, until, accounts=flow_ids)
+    rules = load_rules_text(conn)
+    labels = load_labels(conn)
+    buckets = load_buckets(conn)
+    tags = {r["txn_id"]: r for r in conn.execute(
+        "SELECT txn_id, label, note, need_share FROM txn_tags")}
+
+    rows = conn.execute(
+        """SELECT id, account_id, posted, amount, payee, description, pending
+           FROM transactions WHERE posted >= ? AND posted < ? ORDER BY posted""",
+        (since, until)).fetchall()
+    out = []
+    for r in rows:
+        a = accts.get(r["account_id"])
+        if a is None or a["category"] not in ("cash", "credit"):
+            continue
+        amt = dec(r["amount"])
+        if amt == 0 or r["id"] in moved:
+            continue
+        text = f"{r['payee'] or ''} {r['description'] or ''}".lower()
+        tag = tags.get(r["id"])
+        label = tag["label"] if tag else None
+        if label is None:
+            for pat, lab in rules:
+                if pat in text:
+                    label = lab
+                    break
+        bucket = labels.get(label, UNRESOLVED) if label else UNRESOLVED
+        rank = buckets.get(bucket, 99)
+        share = None
+        if tag and tag["need_share"] is not None:
+            share = max(0.0, min(1.0, float(tag["need_share"])))
+        base = dict(txn_id=r["id"], posted=r["posted"], day=fmt_day(r["posted"]),
+                    account=a["name"], owner=a["owner"], payee=(r["payee"] or "").strip(),
+                    description=(r["description"] or "").strip(), label=label,
+                    bucket=bucket, rank=rank, need_share=share, pending=bool(r["pending"]),
+                    note=tag["note"] if tag else None)
+        if amt > 0:
+            if tag:                              # reimbursement / refund into a bucket
+                out.append(dict(base, kind="refund", amount=-amt))
+            elif a["category"] == "credit":
+                if any(k in text for k in CARD_CREDIT_IS_PAYMENT):
+                    out.append(dict(base, kind="excluded", amount=amt))
+                else:                            # merchant credit back onto the card
+                    out.append(dict(base, kind="refund", amount=-amt))
+            else:
+                src = next((k for k, f in INCOME_PATTERNS if f(text)), "other")
+                out.append(dict(base, kind=f"income:{src}", amount=amt))
+            continue
+        if rank < 0:
+            out.append(dict(base, kind="excluded", amount=-amt))
+            continue
+        out.append(dict(base, kind="spend", amount=-amt))
+    return out
+
+
+def _period_key(day: str, by: str, anchor: datetime) -> str:
+    d = datetime.strptime(day, "%Y-%m-%d")
+    if by == "month":
+        return d.strftime("%Y-%m")
+    wk = (d - anchor).days // 7
+    return (anchor + timedelta(days=7 * wk)).strftime("%Y-%m-%d")
+
+
+def build_spend(conn, since: int, until: int, by: str = "week") -> dict:
+    rows = spend_rows(conn, since, until)
+    anchor = datetime.fromtimestamp(since)
+    anchor -= timedelta(days=(anchor.weekday() + 1) % 7)        # back to Sunday
+    anchor = anchor.replace(hour=0, minute=0, second=0, microsecond=0)
+    buckets = load_buckets(conn)
+
+    periods: dict[str, dict] = {}
+    def P(k):
+        return periods.setdefault(k, {"work": Decimal(0), "nicole": Decimal(0),
+                                      "schwab": Decimal(0), "other_income": Decimal(0),
+                                      "spend": Decimal(0), "excess": Decimal(0),
+                                      "needs": Decimal(0), "less": Decimal(0),
+                                      "unresolved": Decimal(0)})
+    by_bucket: dict[str, Decimal] = {}
+    pb: dict[str, dict[str, Decimal]] = {}      # period -> bucket -> amount
+    by_label: dict[str, Decimal] = {}
+    by_payee: dict[tuple, Decimal] = {}
+    excess_rows = []
+    other_income = []
+    unresolved = {}
+    for r in rows:
+        pkey = _period_key(r["day"], by, anchor)
+        p = P(pkey)
+        k = r["kind"]
+        if k.startswith("income:"):
+            src = k.split(":", 1)[1]
+            if src == "other":
+                p["other_income"] += r["amount"]
+                other_income.append(r)
+            else:
+                p[src] += r["amount"]
+            continue
+        if k == "excluded":
+            continue
+        amt = r["amount"]                        # positive spend, negative refund
+        p["spend"] += amt
+        pbk = pb.setdefault(pkey, {})
+        pbk[r["bucket"]] = pbk.get(r["bucket"], Decimal(0)) + amt
+        if r["bucket"] == UNRESOLVED:
+            p["unresolved"] += amt
+        elif r["rank"] == 0:
+            p["needs"] += amt
+        else:
+            p["less"] += amt
+        by_bucket[r["bucket"]] = by_bucket.get(r["bucket"], Decimal(0)) + amt
+        lab = r["label"] or UNRESOLVED
+        by_label[(r["bucket"], lab)] = by_label.get((r["bucket"], lab), Decimal(0)) + amt
+        pk = (r["bucket"], lab, (r["payee"] or r["description"][:30]).lower()[:28])
+        by_payee[pk] = by_payee.get(pk, Decimal(0)) + amt
+        if r["need_share"] is not None and amt > 0:
+            ex = (amt * Decimal(str(1 - r["need_share"]))).quantize(Decimal("0.01"))
+            p["excess"] += ex
+            if r["bucket"] != UNRESOLVED:
+                p["needs" if r["rank"] == 0 else "less"] -= ex
+            by_bucket[r["bucket"]] -= ex
+            pbk[r["bucket"]] -= ex
+            pbk[EXCESS] = pbk.get(EXCESS, Decimal(0)) + ex
+            by_label[(r["bucket"], lab)] -= ex
+            by_bucket[EXCESS] = by_bucket.get(EXCESS, Decimal(0)) + ex
+            excess_rows.append(dict(r, excess=ex))
+        if r["bucket"] == UNRESOLVED and amt > 0:
+            key = (r["payee"] or r["description"][:40]).strip()
+            u = unresolved.setdefault(key, {"payee": key, "total": Decimal(0), "n": 0,
+                                            "accounts": set(), "ids": []})
+            u["total"] += amt; u["n"] += 1; u["accounts"].add(r["account"]); u["ids"].append(r["txn_id"])
+
+    def rank_of(b):
+        if b == EXCESS:
+            return 0.5
+        return buckets.get(b, 99)
+    bucket_rows = sorted(by_bucket.items(), key=lambda kv: (rank_of(kv[0]), -kv[1]))
+    totals = {k: sum((p[k] for p in periods.values()), Decimal(0))
+              for k in ("work", "nicole", "schwab", "other_income", "spend", "excess",
+                        "needs", "less", "unresolved")}
+    totals["income"] = totals["work"] + totals["nicole"] + totals["schwab"]
+    totals["net"] = totals["income"] - totals["spend"]
+    needs = sum((v for b, v in by_bucket.items() if 0 <= rank_of(b) < 1 and b != EXCESS), Decimal(0))
+    less = sum((v for b, v in by_bucket.items() if rank_of(b) >= 1 and b != UNRESOLVED), Decimal(0))
+    return {
+        "since": fmt_day(since), "until": fmt_day(until - 1), "by": by,
+        "periods": [dict(period=k, **{kk: str(v) for kk, v in p.items()},
+                         income=str(p["work"] + p["nicole"] + p["schwab"]),
+                         net=str(p["work"] + p["nicole"] + p["schwab"] - p["spend"]))
+                    for k, p in sorted(periods.items())],
+        "totals": {k: str(v) for k, v in totals.items()},
+        "needs": str(needs), "less_needed": str(less),
+        "unresolved_total": str(by_bucket.get(UNRESOLVED, Decimal(0))),
+        "buckets": [dict(bucket=b, rank=rank_of(b), amount=str(v)) for b, v in bucket_rows],
+        "period_buckets": {k: {b: str(v) for b, v in sorted(d.items(), key=lambda kv: rank_of(kv[0]))}
+                           for k, d in sorted(pb.items())},
+        "bucket_order": [b for b, _ in bucket_rows],
+        "labels": [dict(bucket=b, label=l, amount=str(v))
+                   for (b, l), v in sorted(by_label.items(),
+                                           key=lambda kv: (rank_of(kv[0][0]), -kv[1]))],
+        "payees": [dict(bucket=b, label=l, payee=pp, amount=str(v))
+                   for (b, l, pp), v in sorted(by_payee.items(), key=lambda kv: -kv[1])],
+        "excess_rows": [dict(day=r["day"], payee=r["payee"], amount=str(r["amount"]),
+                             need_share=r["need_share"], excess=str(r["excess"]),
+                             note=r["note"]) for r in excess_rows],
+        "other_income": [dict(day=r["day"], account=r["account"], amount=str(r["amount"]),
+                              payee=r["payee"], description=r["description"][:60])
+                         for r in other_income],
+        "unresolved": sorted(({**u, "total": str(u["total"]), "accounts": sorted(u["accounts"])}
+                              for u in unresolved.values()),
+                             key=lambda u: -Decimal(u["total"])),
+    }
+
+
+def _k(v) -> str:
+    """Whole dollars with a sign and thousands separators; '-' for zero."""
+    d = Decimal(str(v)).quantize(Decimal("1"))
+    if d == 0:
+        return "-"
+    return f"{'-' if d < 0 else ''}{abs(d):,}"
+
+
+def cmd_spend(args) -> int:
+    conn = connect()
+    if args.since:
+        since = int(datetime.strptime(args.since, "%Y-%m-%d").timestamp())
+    else:
+        days = args.weeks * 7 if args.by == "week" else args.months * 31
+        start = datetime.now() - timedelta(days=days)
+        if args.by == "week":
+            start -= timedelta(days=(start.weekday() + 1) % 7)
+        else:
+            start = start.replace(day=1)
+        since = int(start.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+    until = (int(datetime.strptime(args.until, "%Y-%m-%d").timestamp()) + 86400
+             if args.until else now())
+    d = build_spend(conn, since, until, args.by)
+    if args.json:
+        print(json.dumps(d, indent=2, default=str))
+        return 0
+
+    md = args.md
+    sep = " | " if md else "  "
+    def row(cells, widths):
+        s = sep.join(c.rjust(w) if i else c.ljust(w) for i, (c, w) in enumerate(zip(cells, widths)))
+        return f"| {s} |" if md else s
+    t = d["totals"]
+    first = "Period" if args.by == "month" else "Week of"
+    if args.split:
+        # Needs = rank-0 buckets. Excess = every less-needed bucket (toys, travel,
+        # media, AI tooling) plus the explicit need-share excess. Unresolved apart.
+        hdr = (first, "Work", "Nicole", "Schwab", "Needs", "Excess", "Unresolved", "Net")
+        def cells(p):
+            return (_k(p["work"]), _k(p["nicole"]), _k(p["schwab"]), _k(p["needs"]),
+                    _k(Decimal(p["less"]) + Decimal(p["excess"])), _k(p["unresolved"]), _k(p["net"]))
+    else:
+        hdr = (first, "Work", "Nicole", "Schwab", "Spending", "Net")
+        def cells(p):
+            return (_k(p["work"]), _k(p["nicole"]), _k(p["schwab"]), _k(p["spend"]), _k(p["net"]))
+    body = [(p["period"],) + cells(p) for p in d["periods"]]
+    body.append(("Total",) + cells(t))
+    widths = [max(len(r[i]) for r in [hdr] + body) for i in range(len(hdr))]
+    print(f"Income vs spending, {d['since']} to {d['until']}"
+          + ("" if md else f"  (by {args.by})"))
+    print()
+    print(row(hdr, widths))
+    if md:
+        print("|" + "|".join(("-" * (w + 2)) if not i else ("-" * (w + 1)) + ":" for i, w in enumerate(widths)) + "|")
+    for r in body:
+        print(row(r, widths))
+    if Decimal(t["other_income"]):
+        print(f"\nOther inflows not counted as income: {_k(t['other_income'])}"
+              f" ({len(d['other_income'])} lines; --detail other to list)")
+
+    print(f"\nSpending by bucket" + (" (need rank 0 = need; higher = less needed, 1 is least)" if not md else ""))
+    print()
+    bh = ("Bucket", "Rank", "Amount", "Share")
+    tot = Decimal(t["spend"]) or Decimal(1)
+    brows = [(b["bucket"], "excess" if b["bucket"] == EXCESS else str(b["rank"]),
+              _k(b["amount"]), f"{Decimal(b['amount']) / tot * 100:.0f}%") for b in d["buckets"]]
+    brows.append(("Needs (rank 0)", "", _k(d["needs"]), f"{Decimal(d['needs']) / tot * 100:.0f}%"))
+    brows.append(("Less needed + excess", "", _k(Decimal(d["less_needed"]) + Decimal(t["excess"])),
+                  f"{(Decimal(d['less_needed']) + Decimal(t['excess'])) / tot * 100:.0f}%"))
+    bw = [max(len(r[i]) for r in [bh] + brows) for i in range(4)]
+    print(row(bh, bw))
+    if md:
+        print("|" + "|".join(("-" * (w + 2)) if not i else ("-" * (w + 1)) + ":" for i, w in enumerate(bw)) + "|")
+    for r in brows:
+        print(row(r, bw))
+
+    if args.pivot:
+        cols = [b for b in d["bucket_order"]
+                if (args.pivot == "all") or (b == EXCESS) or
+                   (b != UNRESOLVED and next(x["rank"] for x in d["buckets"] if x["bucket"] == b) >= 1)]
+        if args.pivot == "excess":
+            cols.append(UNRESOLVED) if UNRESOLVED in d["bucket_order"] else None
+        hdr = (first,) + tuple(c.replace(" & ", " & ") for c in cols) + ("Total",)
+        body = []
+        for per, bk in d["period_buckets"].items():
+            vals = [Decimal(bk.get(c, "0")) for c in cols]
+            body.append((per,) + tuple(_k(v) for v in vals) + (_k(sum(vals, Decimal(0))),))
+        tots = [sum((Decimal(bk.get(c, "0")) for bk in d["period_buckets"].values()), Decimal(0)) for c in cols]
+        body.append(("Total",) + tuple(_k(v) for v in tots) + (_k(sum(tots, Decimal(0))),))
+        pw = [max(len(r[i]) for r in [hdr] + body) for i in range(len(hdr))]
+        print(f"\n{'Excess by bucket' if args.pivot == 'excess' else 'All buckets'} by {args.by}")
+        print()
+        print(row(hdr, pw))
+        if md:
+            print("|" + "|".join(("-" * (w + 2)) if not i else ("-" * (w + 1)) + ":" for i, w in enumerate(pw)) + "|")
+        for r in body:
+            print(row(r, pw))
+
+    if args.detail:
+        want = args.detail.lower()
+        print()
+        if want == "other":
+            for r in d["other_income"]:
+                print(f"{r['day']}  {_k(r['amount']):>9}  {r['account'][:24]:<24} {r['payee'][:30]}  {r['description']}")
+        elif want == "excess":
+            for r in d["excess_rows"]:
+                print(f"{r['day']}  {_k(r['amount']):>9}  {r['payee'][:28]:<28} need {r['need_share']:g}"
+                      f" -> excess {_k(r['excess'])}{'  # ' + r['note'] if r['note'] else ''}")
+        elif want == "unresolved":
+            for u in d["unresolved"]:
+                print(f"{_k(u['total']):>9} {u['n']:>3}  {u['payee'][:40]:<40} {', '.join(a[:14] for a in u['accounts'])}")
+                if args.ids:
+                    for i in u["ids"]:
+                        print(f"{'':>15}{i}")
+        else:
+            for p in d["payees"]:
+                if p["bucket"].lower() == want or p["label"].lower() == want:
+                    print(f"{_k(p['amount']):>9}  {p['label'][:22]:<22} {p['payee']}")
+    return 0
+
+
+def cmd_bucket(args) -> int:
+    conn = connect()
+    if args.action == "list":
+        rows = conn.execute("SELECT * FROM buckets ORDER BY need_rank, bucket").fetchall()
+        labels = conn.execute("SELECT label, bucket FROM labels ORDER BY label").fetchall()
+        for r in rows:
+            labs = [l["label"] for l in labels if l["bucket"] == r["bucket"]]
+            print(f"{r['need_rank']:>3}  {r['bucket']:<24} {', '.join(labs)}"
+                  f"{'   # ' + r['note'] if r['note'] else ''}")
+        return 0
+    if args.action == "rm":
+        used = conn.execute("SELECT count(*) FROM labels WHERE bucket=?", (args.bucket,)).fetchone()[0]
+        if used:
+            die(f"{used} labels still point at {args.bucket!r}; move them first")
+        cur = conn.execute("DELETE FROM buckets WHERE bucket=?", (args.bucket,))
+        conn.commit()
+        return 0 if cur.rowcount else 1
+    conn.execute(
+        """INSERT INTO buckets (bucket, need_rank, note, updated_at) VALUES (?,?,?,?)
+           ON CONFLICT(bucket) DO UPDATE SET need_rank=excluded.need_rank,
+               note=COALESCE(excluded.note, buckets.note), updated_at=excluded.updated_at""",
+        (args.bucket, args.rank, args.note, now()))
+    conn.commit()
+    print(f"{args.bucket} rank {args.rank}")
+    return 0
+
+
+def cmd_label(args) -> int:
+    conn = connect()
+    if args.action == "list":
+        for r in conn.execute(
+                "SELECT l.label, l.bucket, l.note FROM labels l LEFT JOIN buckets b ON b.bucket=l.bucket "
+                "ORDER BY COALESCE(b.need_rank, 99), l.bucket, l.label"):
+            print(f"{r['label']:<26} -> {r['bucket']}{'   # ' + r['note'] if r['note'] else ''}")
+        return 0
+    if args.action == "rm":
+        cur = conn.execute("DELETE FROM labels WHERE label=?", (args.label,))
+        conn.commit()
+        return 0 if cur.rowcount else 1
+    if not conn.execute("SELECT 1 FROM buckets WHERE bucket=?", (args.bucket,)).fetchone():
+        die(f"no bucket {args.bucket!r}; create it with: purser bucket set <name> --rank N")
+    conn.execute(
+        """INSERT INTO labels (label, bucket, note, updated_at) VALUES (?,?,?,?)
+           ON CONFLICT(label) DO UPDATE SET bucket=excluded.bucket,
+               note=COALESCE(excluded.note, labels.note), updated_at=excluded.updated_at""",
+        (args.label, args.bucket, args.note, now()))
+    conn.commit()
+    print(f"{args.label} -> {args.bucket}")
+    return 0
+
+
+def cmd_sql(args) -> int:
+    """Ad-hoc read-only query against the ledger.
+
+    Opened with mode=ro so no question anyone asks of this data can modify
+    it. Writes belong to `sync`, `manual` and `classify`, nowhere else.
+    """
+    if not LEDGER.exists():
+        die(f"no ledger at {LEDGER} — run: purser sync")
+    ro = sqlite3.connect(f"file:{LEDGER}?mode=ro", uri=True)
+    ro.row_factory = sqlite3.Row
+    try:
+        rows = ro.execute(args.query).fetchall()
+    except sqlite3.OperationalError as e:
+        die(f"query failed: {e}")
+    if not rows:
+        print("(no rows)")
+        return 0
+    cols = rows[0].keys()
+    if args.json:
+        print(json.dumps([dict(r) for r in rows], indent=2, default=str))
+        return 0
+    widths = [max(len(str(c)), max(len(str(r[c])) for r in rows)) for c in cols]
+    print("  ".join(str(c).ljust(w) for c, w in zip(cols, widths)))
+    print("  ".join("-" * w for w in widths))
+    for r in rows:
+        print("  ".join(str(r[c]).ljust(w) for c, w in zip(cols, widths)))
+    print(f"\n{len(rows)} row(s)")
+    return 0
+
+
+def cmd_schema(args) -> int:
+    """What is queryable, for whoever is writing the next question."""
+    ro = sqlite3.connect(f"file:{LEDGER}?mode=ro", uri=True)
+    for r in ro.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND sql IS NOT NULL"):
+        print(r[0].strip() + ";\n")
+    print("# Resolved category/owner are NOT columns — they are computed.")
+    print("# For those, use: purser classify list   or   purser digest --json")
+    return 0
+
+
+def cmd_manual(args) -> int:
+    conn = connect()
+    if args.action == "list":
+        rows = conn.execute("SELECT * FROM manual_accounts ORDER BY category, name").fetchall()
+        if not rows:
+            print("No manual accounts. Add one with: purser manual set ...")
+            return 0
+        for r in rows:
+            age = (now() - r["as_of"]) // 86400
+            print(f"{r['id']:<16} {r['category']:<12} {fmt_money(r['balance']):>16}  "
+                  f"as of {fmt_day(r['as_of'])} ({age}d ago)")
+            if r["note"]:
+                print(f"{'':<16} {r['note']}")
+        return 0
+
+    if args.action == "rm":
+        cur = conn.execute("DELETE FROM manual_accounts WHERE id=?", (args.id,))
+        conn.commit()
+        print(f"removed {cur.rowcount} entry")
+        return 0 if cur.rowcount else 1
+
+    if args.category not in CATEGORIES:
+        die(f"category must be one of: {', '.join(CATEGORIES)}")
+    try:
+        Decimal(args.balance)
+    except Exception:
+        die(f"balance {args.balance!r} is not a decimal number")
+    as_of = now()
+    if args.as_of:
+        try:
+            as_of = int(datetime.strptime(args.as_of, "%Y-%m-%d").timestamp())
+        except ValueError:
+            die("--as-of must be YYYY-MM-DD")
+    conn.execute(
+        """
+        INSERT INTO manual_accounts (id, institution, name, category, balance,
+                                     currency, as_of, note, updated_at)
+        VALUES (?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(id) DO UPDATE SET
+            institution=excluded.institution, name=excluded.name,
+            category=excluded.category, balance=excluded.balance,
+            as_of=excluded.as_of, note=excluded.note,
+            updated_at=excluded.updated_at
+        """,
+        (args.id, args.institution, args.name, args.category, args.balance,
+         "USD", as_of, args.note, now()),
+    )
+    conn.commit()
+    print(f"{args.id}: {args.name} = {fmt_money(args.balance)} "
+          f"[{args.category}] as of {fmt_day(as_of)}")
+    return 0
+
+
+def cmd_classify(args) -> int:
+    conn = connect()
+    if args.action == "list":
+        for r in load_accounts(conn):
+            cs = "manual" if r["source"] == "manual" else (
+                "set" if r["category_override"] else "auto")
+            os_ = "manual" if r["source"] == "manual" else (
+                "set" if r["owner_override"] else "auto")
+            print(f"{r['category']:<12}({cs:<6}) {r['owner']:<13}({os_:<6}) "
+                  f"{(r['institution'] or '')[:18]:<18} {(r['name'] or '')[:30]}")
+        return 0
+    if args.action == "owner":
+        conn.execute(
+            """INSERT INTO account_meta (account_id, owner, updated_at) VALUES (?,?,?)
+               ON CONFLICT(account_id) DO UPDATE SET
+                   owner=excluded.owner, updated_at=excluded.updated_at""",
+            (args.account_id, args.owner, now()))
+        conn.commit()
+        print(f"{args.account_id} -> owner {args.owner}")
+        return 0
+    if args.category not in CATEGORIES:
+        die(f"category must be one of: {', '.join(CATEGORIES)}")
+    conn.execute(
+        """INSERT INTO account_meta (account_id, category, updated_at) VALUES (?,?,?)
+           ON CONFLICT(account_id) DO UPDATE SET
+               category=excluded.category, updated_at=excluded.updated_at""",
+        (args.account_id, args.category, now()),
+    )
+    conn.commit()
+    print(f"{args.account_id} -> {args.category}")
+    return 0
+
+
+# ------------------------------------------------------------------ sheet
+
+SHEET_COLUMNS = (("personal", "Mine"), ("joint_spouse", "Joint"), ("spouse", "Nicole"))
+SHEET_STALE_DAYS = 3        # synced balance older than this is flagged
+SHEET_MANUAL_OLD_DAYS = 30  # hand-entered figure older than this is flagged
+
+
+def build_sheet(conn) -> dict:
+    """Assets and debts side by side, one column per owner. Credit cards are
+    one row; every loan and every property gets its own row. Business and
+    custodial money is left out and footnoted: neither is spendable by anyone
+    at this table."""
+    rows = load_accounts(conn)
+    owners = [o for o, _ in SHEET_COLUMNS]
+
+    def cell(pred) -> dict:
+        return {o: sum((r["amount"] for r in rows if r["owner"] == o and pred(r)),
+                       Decimal(0)) for o in owners}
+
+    def nonzero(c: dict) -> bool:
+        return any(v != 0 for v in c.values())
+
+    assets: list[tuple[str, dict]] = [("Cash", cell(lambda r: r["category"] == "cash"))]
+    inv = cell(lambda r: r["category"] == "investment")
+    if nonzero(inv):
+        assets.append(("Taxable investments", inv))
+    assets.append(("Retirement", cell(lambda r: r["category"] == "retirement")))
+    for r in rows:
+        if r["category"] == "real_estate" and r["owner"] in owners:
+            assets.append((r["name"], cell(lambda x, rid=r["id"]: x["id"] == rid)))
+    other = cell(lambda r: r["category"] == "other" and r["amount"] > 0)
+    if nonzero(other):
+        assets.append(("Other assets", other))
+
+    debts: list[tuple[str, dict]] = [("Credit cards", cell(lambda r: r["category"] == "credit"))]
+    for r in rows:
+        if r["category"] == "loan" and r["owner"] in owners:
+            debts.append((r["name"], cell(lambda x, rid=r["id"]: x["id"] == rid)))
+    other_d = cell(lambda r: r["category"] == "other" and r["amount"] < 0)
+    if nonzero(other_d):
+        debts.append(("Other debts", other_d))
+    # debts are stored negative; the sheet shows them as positive amounts owed
+    debts = [(label, {o: -v for o, v in c.items()}) for label, c in debts]
+
+    assets_total = {o: sum((c[o] for _, c in assets), Decimal(0)) for o in owners}
+    debts_total = {o: sum((c[o] for _, c in debts), Decimal(0)) for o in owners}
+    net = {o: assets_total[o] - debts_total[o] for o in owners}
+
+    excluded = {}
+    for r in rows:
+        if r["owner"] not in owners:
+            excluded.setdefault(r["owner"], []).append(
+                {"name": r["name"], "amount": r["amount"]})
+
+    stale_cut = now() - SHEET_STALE_DAYS * 86400
+    old_cut = now() - SHEET_MANUAL_OLD_DAYS * 86400
+    stale = [{"name": r["name"], "as_of": r["as_of"]} for r in rows
+             if r["source"] == "synced" and (r["as_of"] or 0) < stale_cut
+             and r["owner"] in owners]
+    manual = [{"name": r["name"], "as_of": r["as_of"], "amount": r["amount"],
+               "old": (r["as_of"] or 0) < old_cut}
+              for r in rows if r["source"] == "manual" and r["owner"] in owners]
+
+    equity = (sum((r["amount"] for r in rows if r["category"] == "real_estate"), Decimal(0))
+              + sum((r["amount"] for r in rows
+                     if r["category"] == "loan" and "MORTGAGE" in (r["name"] or "").upper()),
+                    Decimal(0)))
+
+    return {
+        "columns": SHEET_COLUMNS, "assets": assets, "debts": debts,
+        "assets_total": assets_total, "debts_total": debts_total, "net": net,
+        "household": {"assets": sum(assets_total.values()),
+                      "debts": sum(debts_total.values()),
+                      "net": sum(net.values())},
+        "home_equity": equity, "excluded": excluded, "stale": stale, "manual": manual,
+        "as_of": now(),
+    }
+
+
+def cmd_sheet(args) -> int:
+    conn = connect()
+    s = build_sheet(conn)
+    owners = [o for o, _ in s["columns"]]
+
+    if args.json:
+        def plain(v):
+            if isinstance(v, Decimal):
+                return str(v)
+            if isinstance(v, dict):
+                return {k: plain(x) for k, x in v.items()}
+            if isinstance(v, (list, tuple)):
+                return [plain(x) for x in v]
+            return v
+        out = plain(s)
+        out["assets"] = [{"row": l, **plain(c)} for l, c in s["assets"]]
+        out["debts"] = [{"row": l, **plain(c)} for l, c in s["debts"]]
+        print(json.dumps(out, indent=2))
+        return 0
+
+    def money(v: Decimal) -> str:
+        return "" if v == 0 else fmt_money(v)
+
+    if args.md:
+        heads = [h for _, h in s["columns"]]
+        print("| | " + " | ".join(heads) + " |")
+        print("|---|" + "---|" * len(heads))
+        def line(label, c, bold=False):
+            cells = [money(c[o]) for o in owners]
+            if bold:
+                label = f"**{label}**"
+                cells = [f"**{x}**" if x else "" for x in cells]
+            print(f"| {label} | " + " | ".join(cells) + " |")
+        print("| **Assets** |" + " |" * len(heads))
+        for label, c in s["assets"]:
+            line(label, c)
+        line("Assets total", s["assets_total"], bold=True)
+        print("| **Debts** |" + " |" * len(heads))
+        for label, c in s["debts"]:
+            line(label, c)
+        line("Debts total", s["debts_total"], bold=True)
+        line("Net", s["net"], bold=True)
+        print()
+    else:
+        w = 34
+        heads = [h for _, h in s["columns"]]
+        print(f"{'':<{w}}" + "".join(f"{h:>18}" for h in heads))
+        def line(label, c):
+            print(f"{label[:w]:<{w}}" + "".join(f"{money(c[o]):>18}" for o in owners))
+        print("ASSETS")
+        for label, c in s["assets"]:
+            line("  " + label, c)
+        line("  Assets total", s["assets_total"])
+        print("DEBTS")
+        for label, c in s["debts"]:
+            line("  " + label, c)
+        line("  Debts total", s["debts_total"])
+        print("-" * (w + 18 * len(heads)))
+        line("NET", s["net"])
+        print()
+
+    h = s["household"]
+    print(f"Household combined: assets {fmt_money(h['assets'])}, "
+          f"debts {fmt_money(h['debts'])}, net {fmt_money(h['net'])}. "
+          f"Home equity {fmt_money(s['home_equity'])}.")
+    if s["excluded"]:
+        parts = []
+        for o, items in s["excluded"].items():
+            tot = sum((i["amount"] for i in items), Decimal(0))
+            parts.append(f"{o} {fmt_money(tot)}")
+        print("Not included (not spendable by anyone here): " + "; ".join(parts) + ".")
+    if s["stale"]:
+        print("Stale synced balances: " + "; ".join(
+            f"{x['name']} (as of {fmt_day(x['as_of'])})" for x in s["stale"]) + ".")
+    old = [m for m in s["manual"] if m["old"]]
+    if old:
+        print("Hand-entered figures older than a month: " + "; ".join(
+            f"{x['name']} (as of {fmt_day(x['as_of'])})" for x in old) + ".")
+    return 0
+
+
+# -------------------------------------------------------------- history
+
+
+def row_key_of(r: dict) -> str:
+    """Which sheet row an account feeds. Loans and property are one row each
+    (they have different lives); everything else pools by category."""
+    if r["category"] in ("loan", "real_estate"):
+        return f"{r['category']}:{r['id']}"
+    return r["category"]
+
+
+def snapshot_sheet(conn, day: str | None = None, rows: list[dict] | None = None) -> int:
+    """Write one day's sheet cells. Returns the number of cells written."""
+    day = day or datetime.now().strftime("%Y-%m-%d")
+    rows = rows if rows is not None else load_accounts(conn)
+    cells: dict[tuple[str, str], tuple[str, Decimal]] = {}
+    for r in rows:
+        k = (r["owner"], row_key_of(r))
+        label = r["name"] if ":" in k[1] else k[1]
+        prev = cells.get(k, (label, Decimal(0)))
+        cells[k] = (label, prev[1] + r["amount"])
+    ts = now()
+    conn.executemany(
+        """INSERT INTO sheet_history (day, owner, row_key, label, amount, recorded_at)
+           VALUES (?,?,?,?,?,?)
+           ON CONFLICT(day, owner, row_key) DO UPDATE SET
+               label=excluded.label, amount=excluded.amount, recorded_at=excluded.recorded_at""",
+        [(day, o, k, label, str(amt), ts) for (o, k), (label, amt) in cells.items()],
+    )
+    conn.commit()
+    return len(cells)
+
+
+def backfill_sheet(conn) -> int:
+    """Rebuild sheet_history from balance_history. Synced accounts take each day's
+    last reported balance, carried forward over days with no report. Manual rows
+    are held flat at today's value: they have no history, and pretending otherwise
+    would invent one."""
+    rows = load_accounts(conn)
+    by_id = {r["id"]: r for r in rows}
+    days = [r["d"] for r in conn.execute(
+        "SELECT DISTINCT date(balance_date,'unixepoch','localtime') AS d "
+        "FROM balance_history ORDER BY 1")]
+    if not days:
+        return 0
+    hist = conn.execute(
+        "SELECT account_id, date(balance_date,'unixepoch','localtime') AS d, balance "
+        "FROM balance_history ORDER BY account_id, balance_date").fetchall()
+    per_day: dict[str, dict[str, Decimal]] = {}
+    for h in hist:
+        per_day.setdefault(h["d"], {})[h["account_id"]] = dec(h["balance"])
+    last: dict[str, Decimal] = {}
+    written = 0
+    today = datetime.now().strftime("%Y-%m-%d")
+    for day in days:
+        if day >= today:
+            continue
+        last.update(per_day.get(day, {}))
+        day_rows = []
+        for r in rows:
+            if r["source"] == "manual":
+                day_rows.append(r)
+            elif r["id"] in last:
+                day_rows.append({**r, "amount": last[r["id"]]})
+        written += snapshot_sheet(conn, day, day_rows)
+    written += snapshot_sheet(conn, today, rows)
+    return written
+
+
+def series_history(conn, row_keys: tuple[str, ...], owners: tuple[str, ...] | None) -> list[tuple[str, float]]:
+    """Daily totals of the given rows for the given owners (None = Mine + Joint)."""
+    owners = owners or ("personal", "joint_spouse")
+    q = conn.execute(
+        f"""SELECT day, SUM(CAST(amount AS REAL)) AS v FROM sheet_history
+            WHERE owner IN ({','.join('?' * len(owners))})
+              AND ({' OR '.join(['row_key = ?' if ':' not in k or not k.endswith('*') else 'row_key LIKE ?' for k in row_keys])})
+            GROUP BY day ORDER BY day""",
+        (*owners, *[k[:-1] + '%' if k.endswith('*') else k for k in row_keys]))
+    return [(r["day"], float(r["v"])) for r in q]
+
+
+def monthly_trend(points: list[tuple[str, float]]) -> float:
+    """Least-squares slope of a daily series, in dollars per month."""
+    if len(points) < 2:
+        return 0.0
+    import numpy as np
+    x = np.array([datetime.strptime(d, "%Y-%m-%d").timestamp() / 86400 for d, _ in points])
+    y = np.array([v for _, v in points])
+    slope_per_day = float(np.polyfit(x - x[0], y, 1)[0])
+    return slope_per_day * 30.4375
+
+
+def cmd_history(args) -> int:
+    conn = connect()
+    if args.action == "backfill":
+        n = backfill_sheet(conn)
+        days = conn.execute("SELECT COUNT(DISTINCT day) AS n FROM sheet_history").fetchone()["n"]
+        print(f"sheet_history: {n} cells written, {days} days on file")
+        return 0
+    if args.action == "snapshot":
+        n = snapshot_sheet(conn)
+        print(f"sheet_history: {n} cells for today")
+        return 0
+    # show: cash and total debt by day, last N days
+    cash = dict(series_history(conn, ("cash",), None))
+    debt = dict(series_history(conn, ("credit", "loan:*"), None))
+    days = sorted(set(cash) | set(debt))[-args.days:]
+    print(f"{'day':<12}{'liquid cash':>16}{'total debt':>16}")
+    for d in days:
+        print(f"{d:<12}{fmt_money(Decimal(str(round(cash.get(d, 0), 2)))):>16}"
+              f"{fmt_money(Decimal(str(round(-debt.get(d, 0), 2)))):>16}")
+    return 0
+
+
+# ----------------------------------------------------------- goals/assume
+
+ASSUMPTION_DEFAULTS = {
+    # key: (value, note). All start as placeholders (assumed=1) until confirmed.
+    "irs_interest_rate":   ("0.075", "IRS underpayment rate, per year; project page says ~7.5%"),
+    "irs_penalty_rate":    ("0.06",  "failure-to-pay 0.5%/month while unpaid"),
+    "vest_net":            ("48000", "cash from each RSU vest sale, per project page"),
+    "vest_months":         ("2,5,8,11", "months a vest sells (Feb, May, Aug, Nov)"),
+    "vest_to_irs":         ("1.0",   "share of each vest that goes to the IRS (sequence step 4)"),
+    "auto_rate":           ("0.06",  "Chase auto loan APR"),
+    "auto_payment":        ("1153",  "monthly, measured in the ledger (JPMorgan Chase EXT TRNSFR)"),
+    "mortgage_rate":       ("0.065", "note rate"),
+    "mortgage_payment_pi": ("6900",  "principal + interest part of the $8,034.95 payment (rest is escrow)"),
+    "horizon_months":      ("36",    "how far the projection runs"),
+    "trend_window_days":   ("90",    "history used to measure the card and cash drift"),
+}
+
+
+def load_assumptions(conn) -> dict[str, dict]:
+    out = {k: {"value": v, "note": n, "assumed": 1} for k, (v, n) in ASSUMPTION_DEFAULTS.items()}
+    for r in conn.execute("SELECT * FROM assumptions"):
+        out[r["key"]] = {"value": r["value"], "note": r["note"], "assumed": r["assumed"]}
+    return out
+
+
+def cmd_assume(args) -> int:
+    conn = connect()
+    if args.action == "list":
+        for k, a in load_assumptions(conn).items():
+            tag = "assumed " if a["assumed"] else "confirmed"
+            print(f"{k:<22}{a['value']:>12}  {tag}  {a['note'] or ''}")
+        return 0
+    if args.action == "rm":
+        cur = conn.execute("DELETE FROM assumptions WHERE key=?", (args.key,))
+        conn.commit()
+        print(f"removed {cur.rowcount}; default applies" if cur.rowcount else "no such override")
+        return 0
+    note = args.note or (ASSUMPTION_DEFAULTS.get(args.key, ("", ""))[1])
+    conn.execute(
+        """INSERT INTO assumptions (key, value, note, assumed, updated_at) VALUES (?,?,?,?,?)
+           ON CONFLICT(key) DO UPDATE SET value=excluded.value, note=excluded.note,
+               assumed=excluded.assumed, updated_at=excluded.updated_at""",
+        (args.key, args.value, note, 1 if args.assumed else 0, now()))
+    conn.commit()
+    print(f"{args.key} = {args.value} ({'assumed' if args.assumed else 'confirmed'})")
+    return 0
+
+
+def load_goals(conn) -> list[dict]:
+    return [dict(r) for r in conn.execute("SELECT * FROM goals ORDER BY by_date, key")]
+
+
+def cmd_goal(args) -> int:
+    conn = connect()
+    if args.action == "list":
+        for g in load_goals(conn):
+            scope = g["owner"] or "mine+joint"
+            when = f"by {g['by_date']}" if g["by_date"] else "always"
+            print(f"{g['key']:<14}{g['kind']:<6}{g['series']:<26}{scope:<13}"
+                  f"{fmt_money(g['target']):>14}  {when}  {g['label']}")
+        return 0
+    if args.action == "rm":
+        cur = conn.execute("DELETE FROM goals WHERE key=?", (args.key,))
+        conn.commit()
+        print(f"removed {cur.rowcount}")
+        return 0
+    if args.by_date:
+        try:
+            datetime.strptime(args.by_date, "%Y-%m-%d")
+        except ValueError:
+            die("--by must be YYYY-MM-DD")
+    conn.execute(
+        """INSERT INTO goals (key, label, series, owner, kind, target, by_date, note, updated_at)
+           VALUES (?,?,?,?,?,?,?,?,?)
+           ON CONFLICT(key) DO UPDATE SET label=excluded.label, series=excluded.series,
+               owner=excluded.owner, kind=excluded.kind, target=excluded.target,
+               by_date=excluded.by_date, note=excluded.note, updated_at=excluded.updated_at""",
+        (args.key, args.label, args.series, args.owner, args.kind, args.target,
+         args.by_date, args.note, now()))
+    conn.commit()
+    print(f"{args.key}: {args.label}")
+    return 0
+
+
+# ------------------------------------------------------------ projection
+
+
+def _month_add(d: datetime, k: int) -> datetime:
+    m = d.month - 1 + k
+    return d.replace(year=d.year + m // 12, month=m % 12 + 1, day=1)
+
+
+def build_projection(conn) -> dict:
+    """Month-by-month path of liquid cash and every debt row for Mine + Joint.
+    Three paths. `trend`: cards keep the drift measured in the ledger, loans follow
+    their rates and payments, cash holds flat (its past drift is a vest landing and
+    being spent, which says nothing about next month). `goal`: the same, with
+    goal-bound rows replaced by a straight line to the target Brandon set. `plan`:
+    present only once Brandon has given budget figures (plan_* assumptions), moves
+    his cards by the planned net paydown and cash by the planned monthly build.
+    Nicole's column is not in these totals."""
+    A = {k: v["value"] for k, v in load_assumptions(conn).items()}
+    f = lambda k: float(A[k])
+    horizon = int(f("horizon_months"))
+    window = int(f("trend_window_days"))
+    rows = load_accounts(conn)
+    scope = ("personal", "joint_spouse")
+    today = datetime.now()
+    cutoff = (today - timedelta(days=window)).strftime("%Y-%m-%d")
+
+    def hist(keys, owners=None):
+        pts = series_history(conn, keys, owners)
+        return [p for p in pts if p[0] >= cutoff]
+
+    # --- starting values and drifts
+    cash_h = hist(("cash",))
+    cash0 = cash_h[-1][1] if cash_h else 0.0
+    cash_drift = 0.0   # see docstring: cash only moves on the plan path
+    cards_mine_h = hist(("credit",), ("personal",))
+    cards_joint_h = hist(("credit",), ("joint_spouse",))
+    cards_mine0 = -(cards_mine_h[-1][1] if cards_mine_h else 0.0)
+    cards_joint0 = -(cards_joint_h[-1][1] if cards_joint_h else 0.0)
+    cards_mine_drift = -monthly_trend(cards_mine_h)     # positive = debt growing
+    cards_joint_drift = -monthly_trend(cards_joint_h)
+
+    loans = [r for r in rows if r["category"] == "loan" and r["owner"] in scope]
+
+    def loan_kind(r):
+        up = (r["name"] or "").upper()
+        if "IRS" in up or "TAX" in up:
+            return "irs"
+        if "MORTGAGE" in up:
+            return "mortgage"
+        if "AUTO" in up or "CAR " in up:
+            return "auto"
+        return "flat"
+
+    vest_months = {int(x) for x in A["vest_months"].split(",") if x.strip()}
+    months = [_month_add(today, k) for k in range(horizon + 1)]
+
+    # --- trend path
+    series: dict[str, list[float]] = {"cash": [], "cards_mine": [], "cards_joint": []}
+    for r in loans:
+        series[f"loan:{r['id']}"] = []
+    labels = {"cash": "Liquid cash", "cards_mine": "My credit cards",
+              "cards_joint": "Joint credit cards"}
+    for r in loans:
+        labels[f"loan:{r['id']}"] = r["name"]
+    kinds = {f"loan:{r['id']}": loan_kind(r) for r in loans}
+
+    bal = {f"loan:{r['id']}": -float(r["amount"]) for r in loans}
+    cash, cm, cj = cash0, cards_mine0, cards_joint0
+    for k, m in enumerate(months):
+        if k > 0:
+            cash += cash_drift
+            cm = max(0.0, cm + cards_mine_drift)
+            cj = max(0.0, cj + cards_joint_drift)
+            for key, kind in kinds.items():
+                b = bal[key]
+                if b <= 0:
+                    bal[key] = 0.0
+                    continue
+                if kind == "irs":
+                    b *= 1 + (f("irs_interest_rate") + f("irs_penalty_rate")) / 12
+                    if m.month in vest_months:
+                        b -= f("vest_net") * f("vest_to_irs")
+                elif kind == "auto":
+                    b = b * (1 + f("auto_rate") / 12) - f("auto_payment")
+                elif kind == "mortgage":
+                    b = b * (1 + f("mortgage_rate") / 12) - f("mortgage_payment_pi")
+                bal[key] = max(0.0, b)
+        series["cash"].append(cash)
+        series["cards_mine"].append(cm)
+        series["cards_joint"].append(cj)
+        for key in kinds:
+            series[key].append(bal[key])
+
+    # --- goal path: goal-bound rows go straight to target by their date
+    goals = load_goals(conn)
+    goal_series = {k: list(v) for k, v in series.items()}
+    goal_lines = []
+    for g in goals:
+        if g["kind"] != "reach" or not g["by_date"]:
+            continue
+        # map the goal onto a projection series
+        if g["series"] == "credit" and g["owner"] == "personal":
+            key = "cards_mine"
+        elif g["series"] == "credit" and g["owner"] == "joint_spouse":
+            key = "cards_joint"
+        elif g["series"] in series:
+            key = g["series"]
+        else:
+            continue
+        end = datetime.strptime(g["by_date"], "%Y-%m-%d")
+        n_end = max(1, (end.year - today.year) * 12 + end.month - today.month)
+        start_v, target = series[key][0], float(g["target"])
+        path = [start_v + (target - start_v) * min(1.0, k / n_end) for k in range(len(months))]
+        goal_series[key] = path
+        goal_lines.append({"key": key, "label": g["label"], "by": g["by_date"], "target": target})
+
+    # --- plan path: his budget, if he has given one
+    plan_series = None
+    plan_inputs = {k: v for k, v in load_assumptions(conn).items() if k.startswith("plan_")}
+    if plan_inputs:
+        paydown = float(plan_inputs.get("plan_card_paydown_month", {"value": "0"})["value"])
+        build = float(plan_inputs.get("plan_cash_build_month", {"value": "0"})["value"])
+        start = plan_inputs.get("plan_start", {"value": months[1].strftime("%Y-%m")})["value"]
+        plan_series = {k: list(v) for k, v in series.items()}
+        cm, cash = series["cards_mine"][0], series["cash"][0]
+        for i, m in enumerate(months):
+            if i > 0 and m.strftime("%Y-%m") >= start:
+                cm = max(0.0, cm - paydown)
+                cash += build
+            plan_series["cards_mine"][i] = cm
+            plan_series["cash"][i] = cash
+
+    debt_keys = [k for k in series if k != "cash"]
+    total_debt = [sum(series[k][i] for k in debt_keys) for i in range(len(months))]
+    goal_debt = [sum(goal_series[k][i] for k in debt_keys) for i in range(len(months))]
+    plan_debt = ([sum(plan_series[k][i] for k in debt_keys) for i in range(len(months))]
+                 if plan_series else None)
+    floors = [g for g in goals if g["kind"] == "floor"]
+
+    return {
+        "months": [m.strftime("%Y-%m") for m in months],
+        "labels": labels, "kinds": kinds,
+        "trend": series, "goal": goal_series, "plan": plan_series,
+        "total_debt": total_debt, "goal_total_debt": goal_debt, "plan_total_debt": plan_debt,
+        "plan_inputs": {k: v["value"] for k, v in plan_inputs.items()},
+        "drift": {"cash": cash_drift, "cards_mine": cards_mine_drift,
+                  "cards_joint": cards_joint_drift},
+        "goals": goal_lines, "floors": floors,
+        "assumed": [k for k, v in load_assumptions(conn).items() if v["assumed"]],
+        "history": {"cash": series_history(conn, ("cash",), None),
+                    "debt": [(d, -v) for d, v in series_history(conn, ("credit", "loan:*"), None)],
+                    "cards_mine": [(d, -v) for d, v in series_history(conn, ("credit",), ("personal",))],
+                    "cards_joint": [(d, -v) for d, v in series_history(conn, ("credit",), ("joint_spouse",))],
+                    **{f"loan:{r['id']}": [(d, -v) for d, v in series_history(conn, (f"loan:{r['id']}",), None)]
+                       for r in loans}},
+        "window_days": window,
+    }
+
+
+def cmd_project(args) -> int:
+    conn = connect()
+    if not conn.execute("SELECT 1 FROM sheet_history LIMIT 1").fetchone():
+        backfill_sheet(conn)
+    P = build_projection(conn)
+    if args.json:
+        print(json.dumps(P, indent=2, default=str))
+        return 0
+    step = args.step
+    print(f"{'month':<9}{'liquid cash':>14}{'total debt':>14}{'goal path':>14}"
+          f"{'my cards':>12}{'IRS':>12}")
+    irs_key = next((k for k, kind in P["kinds"].items() if kind == "irs"), None)
+    for i, m in enumerate(P["months"]):
+        if i % step and i != len(P["months"]) - 1:
+            continue
+        irs = P["trend"][irs_key][i] if irs_key else 0
+        print(f"{m:<9}{P['trend']['cash'][i]:>14,.0f}{P['total_debt'][i]:>14,.0f}"
+              f"{P['goal_total_debt'][i]:>14,.0f}{P['trend']['cards_mine'][i]:>12,.0f}{irs:>12,.0f}")
+    d = P["drift"]
+    print(f"\nCard drift measured over the last {P['window_days']} days, per month: "
+          f"mine {d['cards_mine']:+,.0f}, joint {d['cards_joint']:+,.0f}. Cash held flat on the trend path.")
+    if P["plan"]:
+        print("Budget plan: " + ", ".join(f"{k} = {v}" for k, v in P["plan_inputs"].items()))
+    else:
+        print("No budget plan entered: purser assume set plan_card_paydown_month <amount> [--confirmed]")
+    for g in P["goals"]:
+        print(f"Goal: {g['label']} -> {g['target']:,.0f} by {g['by']}")
+    if P["assumed"]:
+        print("Still placeholders: " + ", ".join(P["assumed"]) + "  (purser assume set <key> <value> --confirmed)")
+    return 0
+
+
+# ----------------------------------------------------------------- chart
+
+CHART_DIR = LEDGER_DIR / "charts"
+
+# dataviz reference palette, light mode
+_INK, _INK2, _MUTED, _GRID, _AXIS, _SURFACE = "#0b0b0b", "#52514e", "#898781", "#e1e0d9", "#c3c2b7", "#fcfcfb"
+_ACTUAL, _GOAL, _PLAN = "#2a78d6", "#eb6834", "#1baf7a"      # slots 1, 2, 3
+
+
+def _money_axis(ax):
+    from matplotlib.ticker import FuncFormatter
+    def fmt(v, _):
+        a = abs(v)
+        sign = "-" if v < 0 else ""
+        if a >= 1e6:
+            return f"{sign}${a/1e6:.1f}M"
+        if a >= 1e3:
+            return f"{sign}${a/1e3:.0f}K"
+        return f"{sign}${a:.0f}"
+    ax.yaxis.set_major_formatter(FuncFormatter(fmt))
+
+
+def _style(ax, title, today_value=None):
+    if today_value is not None:
+        title = f"{title}   ${today_value:,.0f} today"
+    ax.set_facecolor(_SURFACE)
+    for s in ("top", "right"):
+        ax.spines[s].set_visible(False)
+    for s in ("left", "bottom"):
+        ax.spines[s].set_color(_AXIS)
+        ax.spines[s].set_linewidth(1)
+    ax.grid(axis="y", color=_GRID, linewidth=1, linestyle="-")
+    ax.set_axisbelow(True)
+    ax.tick_params(colors=_MUTED, labelsize=9, length=0)
+    ax.set_title(title, loc="left", fontsize=11, color=_INK, pad=10)
+    _money_axis(ax)
+
+
+def _end_label(ax, x, y, text):
+    # a surface-colored pad behind the label is the 2px ring the mark specs ask for
+    ax.annotate(text, (x, y), xytext=(8, 0), textcoords="offset points",
+                va="center", fontsize=9, color=_INK2,
+                bbox=dict(boxstyle="round,pad=0.2", facecolor=_SURFACE, edgecolor="none"))
+
+
+def _dates(months):
+    return [datetime.strptime(m, "%Y-%m") for m in months]
+
+
+def render_charts(conn, out_dir: Path) -> list[Path]:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import matplotlib.dates as mdates
+    from matplotlib.lines import Line2D
+
+    plt.rcParams.update({"font.family": "sans-serif", "font.size": 10,
+                         "text.color": _INK, "axes.labelcolor": _INK2})
+    P = build_projection(conn)
+    xs = _dates(P["months"])
+    out_dir.mkdir(parents=True, exist_ok=True)
+    today = datetime.now()
+    stamp = today.strftime("%Y-%m-%d")
+    paths = []
+
+    def hist_xy(pts):
+        return [datetime.strptime(d, "%Y-%m-%d") for d, _ in pts], [v for _, v in pts]
+
+    def draw(ax, hist_pts, trend, goal=None, floor=None, plan=None):
+        hx, hy = hist_xy(hist_pts)
+        if hx:
+            ax.plot(hx, hy, color=_ACTUAL, linewidth=2, solid_capstyle="round", solid_joinstyle="round")
+        ax.plot(xs, trend, color=_ACTUAL, linewidth=2, linestyle=(0, (4, 3)))
+        if goal is not None:
+            ax.plot(xs, goal, color=_GOAL, linewidth=2)
+        if plan is not None:
+            ax.plot(xs, plan, color=_PLAN, linewidth=2)
+        if floor is not None:
+            ax.axhline(floor, color=_AXIS, linewidth=1)
+        ax.axvline(today, color=_AXIS, linewidth=1)
+        ax.xaxis.set_major_locator(mdates.MonthLocator(bymonth=(1, 7)))
+        ax.xaxis.set_major_formatter(mdates.DateFormatter("%b\n%Y"))
+        ax.margins(x=0.02)
+        ax.set_xlim(left=(hx[0] if hx else xs[0]), right=xs[-1] + timedelta(days=60))
+        # labels only at the horizon; today's value is in the panel title
+        allv = list(hy) + list(trend) + (list(goal) if goal is not None else []) \
+               + (list(plan) if plan is not None else []) + ([floor] if floor is not None else [])
+        top, bot = max(allv), min(allv)
+        span = max(top - bot, abs(top) * 0.25, 1.0)
+        ax.set_ylim(min(bot, 0) - (0.08 * span if bot < 0 else 0), top + 0.15 * span)
+        ends = [("trend", trend[-1])]
+        if goal is not None:
+            ends.append(("goal", goal[-1]))
+        if plan is not None:
+            ends.append(("plan", plan[-1]))
+        # drop a label that would sit on top of another
+        placed = []
+        for _, v in sorted(ends, key=lambda e: -e[1]):
+            if all(abs(v - q) > 0.06 * span for q in placed):
+                _end_label(ax, xs[-1], v, f"${v:,.0f}")
+                placed.append(v)
+
+    legend_items = [Line2D([], [], color=_ACTUAL, linewidth=2, label="Actual"),
+                    Line2D([], [], color=_ACTUAL, linewidth=2, linestyle=(0, (4, 3)), label="Current trend"),
+                    Line2D([], [], color=_GOAL, linewidth=2, label="Goal path")]
+    if P["plan"]:
+        legend_items.append(Line2D([], [], color=_PLAN, linewidth=2, label="Budget plan"))
+
+    # ---- figure 1: liquid cash and total debt
+    fig, (a1, a2) = plt.subplots(2, 1, figsize=(11, 8.5), sharex=False)
+    fig.patch.set_facecolor(_SURFACE)
+    _style(a1, "Liquid cash, Mine + Joint", P["trend"]["cash"][0])
+    cash_floor = next((float(g["target"]) for g in P["floors"] if g["series"] == "cash"), None)
+    draw(a1, P["history"]["cash"], P["trend"]["cash"], floor=cash_floor,
+         plan=P["plan"]["cash"] if P["plan"] else None)
+    _style(a2, "Total debt, Mine + Joint (cards, auto, IRS, mortgage)", P["total_debt"][0])
+    draw(a2, P["history"]["debt"], P["total_debt"], P["goal_total_debt"], plan=P["plan_total_debt"])
+    fig.legend(handles=legend_items, loc="upper right", frameon=False, ncol=4,
+               bbox_to_anchor=(0.99, 0.995), fontsize=9)
+    d = P["drift"]
+    foot = (f"Trend: cards keep the drift measured over the last {P['window_days']} days "
+            f"(mine {d['cards_mine']:+,.0f}/mo, joint {d['cards_joint']:+,.0f}/mo); cash held flat; "
+            f"IRS paid from vests; loans amortize.  "
+            + "  ".join(f"Goal: {g['label']} by {g['by']}." for g in P["goals"]))
+    if P["plan"]:
+        foot += "\nBudget plan: " + ", ".join(f"{k[5:]} {v}" for k, v in P["plan_inputs"].items()) + "."
+    else:
+        foot += "\nNo budget plan entered yet (purser assume set plan_card_paydown_month <amount>)."
+    if P["assumed"]:
+        foot += "\nPlaceholder assumptions: " + ", ".join(P["assumed"]) + "."
+    import textwrap
+    wrapped = "\n".join(line for para in foot.split("\n")
+                        for line in textwrap.wrap(para, 150))
+    n_lines = wrapped.count("\n") + 1
+    fig.text(0.01, 0.005, wrapped, fontsize=8, color=_MUTED, va="bottom")
+    fig.suptitle(f"Cash and debt, as of {stamp}", x=0.01, ha="left", fontsize=13, color=_INK)
+    fig.tight_layout(rect=(0, 0.02 + 0.016 * n_lines, 1, 0.96))
+    p1 = out_dir / "cash-and-debt.png"
+    fig.savefig(p1, dpi=160, facecolor=_SURFACE)
+    plt.close(fig)
+    paths.append(p1)
+
+    # ---- figure 2: each debt on its own axis (small multiples; one axis each)
+    keys = ["cards_mine", "cards_joint"] + [k for k in P["kinds"]]
+    n = len(keys)
+    fig, axes = plt.subplots(n, 1, figsize=(10, 2.9 * n + 0.8), squeeze=False)
+    fig.patch.set_facecolor(_SURFACE)
+    goal_keys = {g["key"] for g in P["goals"]}
+    for ax, key in zip(axes.flat, keys):
+        _style(ax, P["labels"][key], P["trend"][key][0])
+        draw(ax, P["history"].get(key, []), P["trend"][key],
+             P["goal"][key] if key in goal_keys else None,
+             plan=P["plan"][key] if P["plan"] and key == "cards_mine" else None)
+    fig.legend(handles=legend_items, loc="upper right", frameon=False, ncol=4,
+               bbox_to_anchor=(0.99, 0.995), fontsize=9)
+    fig.suptitle(f"Each debt, as of {stamp}", x=0.01, ha="left", fontsize=13, color=_INK)
+    fig.tight_layout(rect=(0, 0.01, 1, 0.975))
+    p2 = out_dir / "debts.png"
+    fig.savefig(p2, dpi=160, facecolor=_SURFACE)
+    plt.close(fig)
+    paths.append(p2)
+
+    latest = CHART_DIR / "latest"
+    latest.mkdir(parents=True, exist_ok=True)
+    for p in paths:
+        (latest / p.name).write_bytes(p.read_bytes())
+    return paths
+
+
+def maybe_monthly_chart(conn) -> None:
+    """Regenerate the charts on the first sync of each month."""
+    month_dir = CHART_DIR / datetime.now().strftime("%Y-%m")
+    if month_dir.exists():
+        return
+    if not conn.execute("SELECT 1 FROM sheet_history LIMIT 1").fetchone():
+        backfill_sheet(conn)
+    for p in render_charts(conn, month_dir):
+        print(f"  chart: {p}")
+
+
+def cmd_chart(args) -> int:
+    conn = connect()
+    if not conn.execute("SELECT 1 FROM sheet_history LIMIT 1").fetchone():
+        backfill_sheet(conn)
+    out = Path(args.out).expanduser() if args.out else CHART_DIR / datetime.now().strftime("%Y-%m")
+    for p in render_charts(conn, out):
+        print(p)
+    return 0
+
+
+def cmd_accounts(args) -> int:
+    conn = connect()
+    rows = load_accounts(conn)
+    if not rows:
+        print("No accounts yet. Run: purser sync")
+        return 0
+    for r in rows:
+        if r["source"] == "manual":
+            print(f"{r['institution']} / {r['name']}  [manual]")
+            print(f"    balance       {fmt_money(r['balance'])}  (as of {fmt_day(r['as_of'])})")
+            print(f"    category      {r['category']}")
+            if r["note"]:
+                print(f"    note          {r['note']}")
+            print()
+            continue
+        n_txn = conn.execute(
+            "SELECT COUNT(*) AS n FROM transactions WHERE account_id=?", (r["id"],)
+        ).fetchone()["n"]
+        newest = conn.execute(
+            "SELECT MAX(posted) AS p FROM transactions WHERE account_id=?", (r["id"],)
+        ).fetchone()["p"]
+        n_hold = conn.execute(
+            "SELECT COUNT(DISTINCT holding_id) AS n FROM holdings WHERE account_id=?",
+            (r["id"],),
+        ).fetchone()["n"]
+        print(f"{r['institution']} / {r['name']}"
+              f"{'  [manual]' if r['source'] == 'manual' else ''}")
+        print(f"    id            {r['id']}")
+        print(f"    balance       {fmt_money(r['balance'], r['currency'] or 'USD')}"
+              f"  (as of {fmt_day(r['as_of'])})")
+        print(f"    category      {r['category']}"
+              f"{' (override)' if r['category_override'] else ''}")
+        print(f"    transactions  {n_txn}  (newest {fmt_day(newest)})")
+        if n_hold:
+            print(f"    holdings      {n_hold} positions")
+        print()
+    return 0
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(prog="purser", description="SimpleFIN -> local SQLite ledger")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    c = sub.add_parser("claim", help="one-time: exchange a setup token for an access URL")
+    c.add_argument("setup_token")
+
+    s = sub.add_parser("sync", help="pull accounts and recent transactions")
+    s.add_argument("--days", type=int, default=30, help="lookback window (max 90)")
+
+    b = sub.add_parser("backfill", help="walk history back in 90-day windows")
+    b.add_argument("--years", type=float, default=2.0)
+
+    sub.add_parser("status", help="balances and net worth")
+
+    q = sub.add_parser("sql", help="read-only query against the ledger")
+    q.add_argument("query")
+    q.add_argument("--json", action="store_true")
+    sub.add_parser("schema", help="print the ledger schema")
+
+    dg = sub.add_parser("digest", help="computed report data (numbers come from here)")
+    dg.add_argument("--json", action="store_true")
+
+    m = sub.add_parser("manual", help="assets/liabilities SimpleFIN cannot reach")
+    msub = m.add_subparsers(dest="action", required=True)
+    msub.add_parser("list", help="show manual entries and their age")
+    mset = msub.add_parser("set", help="add or update a manual entry")
+    mset.add_argument("id")
+    mset.add_argument("--name", required=True)
+    mset.add_argument("--balance", required=True, help="negative for a debt")
+    mset.add_argument("--category", required=True, choices=CATEGORIES)
+    mset.add_argument("--institution", default=None)
+    mset.add_argument("--as-of", dest="as_of", default=None, help="YYYY-MM-DD")
+    mset.add_argument("--note", default=None)
+    mrm = msub.add_parser("rm", help="remove a manual entry")
+    mrm.add_argument("id")
+
+    tg = sub.add_parser("tag", help="manual labels for individual transactions")
+    tsub = tg.add_subparsers(dest="action", required=True)
+    tset = tsub.add_parser("set", help="tag one transaction")
+    tset.add_argument("txn_id")
+    tset.add_argument("label")
+    tset.add_argument("--note", default=None)
+    tset.add_argument("--owner", choices=OWNERS, default=None)
+    tset.add_argument("--category", choices=CATEGORIES, default=None)
+    tset.add_argument("--need-share", dest="need_share", type=float, default=None,
+                      help="fraction that was a need (0..1); the rest reports as Excess")
+    tsub.add_parser("list", help="show existing tags")
+    trm = tsub.add_parser("rm", help="remove a tag")
+    trm.add_argument("txn_id")
+    texp = tsub.add_parser("export", help="write a worksheet of untagged opaque spend")
+    texp.add_argument("file")
+    texp.add_argument("--days", type=int, default=120)
+    texp.add_argument("--all", action="store_true", help="include already-tagged rows")
+    timp = tsub.add_parser("import", help="read a filled-in worksheet back")
+    timp.add_argument("file")
+
+    ru = sub.add_parser("rule", help="per-payee overrides (beat account ownership)")
+    rsub = ru.add_subparsers(dest="action", required=True)
+    rsub.add_parser("list", help="show payee rules")
+    rset = rsub.add_parser("set", help="add or update a payee rule")
+    rset.add_argument("pattern", help="case-insensitive substring of the payee")
+    rset.add_argument("--owner", choices=OWNERS, default=None)
+    rset.add_argument("--category", choices=CATEGORIES, default=None)
+    rset.add_argument("--label", default=None, help="free-text reporting tag")
+    rset.add_argument("--note", default=None)
+    rrm = rsub.add_parser("rm", help="remove a payee rule")
+    rrm.add_argument("pattern")
+
+    cl = sub.add_parser("classify", help="review or override account categories")
+    clsub = cl.add_subparsers(dest="action", required=True)
+    clsub.add_parser("list", help="show every account and its category")
+    clset = clsub.add_parser("set", help="override one account's category")
+    clset.add_argument("account_id")
+    clset.add_argument("category", choices=CATEGORIES)
+    owset = clsub.add_parser("owner", help="override whose money an account is")
+    owset.add_argument("account_id")
+    owset.add_argument("owner", choices=OWNERS)
+    sub.add_parser("accounts", help="per-account detail")
+    sh = sub.add_parser("sheet", help="balance sheet by owner: Mine / Joint / Nicole")
+    sh.add_argument("--md", action="store_true", help="markdown table")
+    sh.add_argument("--json", action="store_true")
+
+    hi = sub.add_parser("history", help="daily snapshots of the sheet")
+    hisub = hi.add_subparsers(dest="action", required=True)
+    hisub.add_parser("backfill", help="rebuild from balance_history")
+    hisub.add_parser("snapshot", help="write today's cells")
+    hshow = hisub.add_parser("show", help="liquid cash and total debt by day")
+    hshow.add_argument("--days", type=int, default=30)
+
+    go = sub.add_parser("goal", help="targets with dates, drawn on the charts")
+    gosub = go.add_subparsers(dest="action", required=True)
+    gosub.add_parser("list")
+    gset = gosub.add_parser("set", help="add or update a goal")
+    gset.add_argument("key")
+    gset.add_argument("--label", required=True)
+    gset.add_argument("--series", required=True, help="sheet row: cash, credit, loan:<id> ...")
+    gset.add_argument("--owner", choices=OWNERS, help="omit for Mine + Joint")
+    gset.add_argument("--kind", choices=("reach", "floor"), default="reach")
+    gset.add_argument("--target", required=True)
+    gset.add_argument("--by", dest="by_date", help="YYYY-MM-DD (reach goals)")
+    gset.add_argument("--note")
+    grm = gosub.add_parser("rm")
+    grm.add_argument("key")
+
+    asu = sub.add_parser("assume", help="rates and cadences the projection uses")
+    asub = asu.add_subparsers(dest="action", required=True)
+    asub.add_parser("list")
+    aset = asub.add_parser("set")
+    aset.add_argument("key")
+    aset.add_argument("value")
+    aset.add_argument("--note")
+    aset.add_argument("--confirmed", dest="assumed", action="store_false",
+                      help="this is a real figure, not a placeholder")
+    arm = asub.add_parser("rm")
+    arm.add_argument("key")
+
+    pj = sub.add_parser("project", help="liquid cash and total debt, month by month")
+    pj.add_argument("--step", type=int, default=3, help="print every Nth month")
+    pj.add_argument("--json", action="store_true")
+
+    ch = sub.add_parser("chart", help="PNG charts into ~/fin/charts/<month>/ and latest/")
+    ch.add_argument("--out", help="directory (default ~/fin/charts/<YYYY-MM>)")
+
+    sp = sub.add_parser("spend", help="income vs spending by week or month, spending by bucket")
+    sp.add_argument("--by", choices=("week", "month"), default="week")
+    sp.add_argument("--weeks", type=int, default=13)
+    sp.add_argument("--months", type=int, default=3)
+    sp.add_argument("--since", help="YYYY-MM-DD (overrides --weeks/--months)")
+    sp.add_argument("--until", help="YYYY-MM-DD inclusive (default today)")
+    sp.add_argument("--detail", help="bucket or label name, or: unresolved | excess | other")
+    sp.add_argument("--ids", action="store_true", help="with --detail unresolved: print txn ids")
+    sp.add_argument("--pivot", choices=("excess", "all"),
+                    help="period x bucket table: the less-needed buckets + Excess, or every bucket")
+    sp.add_argument("--split", action="store_true",
+                    help="spending as Needs / Excess (less-needed buckets + need-share excess) / Unresolved")
+    sp.add_argument("--md", action="store_true")
+    sp.add_argument("--json", action="store_true")
+
+    bu = sub.add_parser("bucket", help="spend buckets and their need rank")
+    busub = bu.add_subparsers(dest="action", required=True)
+    busub.add_parser("list")
+    buset = busub.add_parser("set")
+    buset.add_argument("bucket")
+    buset.add_argument("--rank", type=int, required=True,
+                       help="0 = need; 1.. = less needed, 1 least; -1 = excluded")
+    buset.add_argument("--note")
+    burm = busub.add_parser("rm")
+    burm.add_argument("bucket")
+
+    la = sub.add_parser("label", help="which bucket a label reports in")
+    lasub = la.add_subparsers(dest="action", required=True)
+    lasub.add_parser("list")
+    laset = lasub.add_parser("set")
+    laset.add_argument("label")
+    laset.add_argument("bucket")
+    laset.add_argument("--note")
+    larm = lasub.add_parser("rm")
+    larm.add_argument("label")
+
+    args = p.parse_args()
+
+    if args.cmd == "claim":
+        claim(args.setup_token)
+        return 0
+    if args.cmd == "sync":
+        if not 1 <= args.days <= WINDOW_DAYS:
+            die(f"--days must be between 1 and {WINDOW_DAYS}")
+        return cmd_sync(args)
+    if args.cmd == "backfill":
+        return cmd_backfill(args)
+    if args.cmd == "status":
+        return cmd_status(args)
+    if args.cmd == "sql":
+        return cmd_sql(args)
+    if args.cmd == "schema":
+        return cmd_schema(args)
+    if args.cmd == "digest":
+        return cmd_digest(args)
+    if args.cmd == "manual":
+        return cmd_manual(args)
+    if args.cmd == "classify":
+        return cmd_classify(args)
+    if args.cmd == "rule":
+        return cmd_rule(args)
+    if args.cmd == "tag":
+        return cmd_tag(args)
+    if args.cmd == "accounts":
+        return cmd_accounts(args)
+    if args.cmd == "sheet":
+        return cmd_sheet(args)
+    if args.cmd == "history":
+        return cmd_history(args)
+    if args.cmd == "goal":
+        return cmd_goal(args)
+    if args.cmd == "assume":
+        return cmd_assume(args)
+    if args.cmd == "project":
+        return cmd_project(args)
+    if args.cmd == "chart":
+        return cmd_chart(args)
+    if args.cmd == "spend":
+        return cmd_spend(args)
+    if args.cmd == "bucket":
+        return cmd_bucket(args)
+    if args.cmd == "label":
+        return cmd_label(args)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

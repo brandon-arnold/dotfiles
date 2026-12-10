@@ -1,0 +1,12 @@
+[Unit]
+Description=purser-herald - daily financial digest from the local ledger
+Documentation=file:///home/brandon/scripts/purser-herald
+After=network-online.target purser.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=brandon
+Environment=HOME=/home/brandon
+Environment=PATH=/home/brandon/.local/bin:/home/brandon/.npm-packages/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/uv run --script /home/brandon/scripts/purser-herald

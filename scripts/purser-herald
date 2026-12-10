@@ -1,0 +1,198 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["claude-agent-sdk"]
+# ///
+# purser-herald — reads the ledger, says what changed.
+#
+# The split that matters: `purser digest --json` computes EVERY number in
+# SQL with Decimal arithmetic. This script hands that dict to Claude, which
+# writes prose about it and nothing else. The model never adds, subtracts,
+# or restates a figure it was not given. A finance digest that hallucinates
+# a balance is worse than no digest.
+#
+# Posting goes through openclaw to Discord. With no target configured the
+# run is a DRY RUN: the report goes to stdout and journald only. A complete
+# financial position is not something to broadcast into a channel picked by
+# default.
+#
+# Config: ~/.config/purser/config.toml
+#   [discord]
+#   target = ""            # "channel:<id>" to enable posting
+#
+# Usage: purser-herald [--dry-run] [--no-llm]
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+
+CONFIG = Path("~/.config/purser/config.toml").expanduser()
+PURSER = Path("~/scripts/purser").expanduser()
+OPENCLAW = Path("~/.npm-packages/bin/openclaw").expanduser()
+
+DEFAULT_CONFIG = """# purser-herald configuration
+[discord]
+# Set to "channel:<id>" to enable posting. Empty = dry run (stdout only).
+target = ""
+
+[herald]
+# Skip the LLM commentary and post only the computed figures.
+commentary = true
+"""
+
+SYSTEM_PROMPT = """\
+You are purser-herald, writing a short daily financial digest for Brandon.
+
+You are given a JSON object of figures already computed from his ledger.
+
+ABSOLUTE RULE: every number you write must be copied verbatim from that JSON.
+Do not add, subtract, average, annualise, convert, or otherwise derive any
+figure. If a comparison you want to make is not already in the JSON, do not
+make it. When a value is null, say the data is not there yet rather than
+estimating it. A wrong number here is worse than a missing one.
+
+Write 3-5 short lines of plain prose. No preamble, no sign-off, no markdown
+headers, no bullet characters. Lead with whatever actually deserves his
+attention today, which is usually NOT net worth (it barely moves).
+
+Prioritise, in order:
+1. Anything in stalled_feeds, stale_connections or last_sync_errors -- a dead
+   bank feed means the other numbers are quietly wrong, so say so first and
+   name the institution. stalled_feeds is the strongest of these: it means an
+   account broke its own established transaction rhythm while its balance kept
+   refreshing, which looks healthy and is not.
+   Do NOT report quiet_accounts as a problem -- those are low-balance or
+   dormant accounts with too little history to judge, and saying they are
+   broken would be wrong.
+2. A real change in spending: compare spend_last_7d against spend_prior_7d only
+   using those two given values, and name the largest charges driving it.
+3. Anything genuinely unusual in the charges.
+Mention net worth only if nothing above is worth saying.
+
+Note that transfers_excluded_7d transactions were identified as internal
+movement between his own accounts and excluded from spending -- only mention
+this if it is relevant to explaining a figure.
+
+Be direct and specific. No financial advice, no encouragement, no praise.\
+"""
+
+
+def load_config() -> dict:
+    if not CONFIG.exists():
+        CONFIG.parent.mkdir(parents=True, exist_ok=True)
+        CONFIG.write_text(DEFAULT_CONFIG)
+        print(f"purser-herald: wrote default config to {CONFIG}", file=sys.stderr)
+    with CONFIG.open("rb") as fh:
+        return tomllib.load(fh)
+
+
+def get_digest() -> dict:
+    res = subprocess.run(
+        ["uv", "run", "--script", str(PURSER), "digest", "--json"],
+        capture_output=True, text=True, timeout=180,
+    )
+    if res.returncode != 0:
+        print(f"purser-herald: digest failed: {res.stderr.strip()}", file=sys.stderr)
+        sys.exit(1)
+    return json.loads(res.stdout)
+
+
+def deterministic_lines(d: dict) -> list[str]:
+    """The figures, stated without an LLM. Always included."""
+    lines = [
+        f"Net worth {money(d['net_worth'])} · liquid {money(d['liquid'])} "
+        f"· {d['account_count']} accounts",
+        f"Spend last 7d {money(d['spend_last_7d'])} (prior 7d {money(d['spend_prior_7d'])})",
+    ]
+    if d.get("top_charges_7d"):
+        top = d["top_charges_7d"][:3]
+        lines.append("Largest: " + ", ".join(
+            f"{t['desc'][:28]} {money(t['amount'])}" for t in top))
+    for sf in d.get("stalled_feeds", []):
+        lines.append(f"STALLED FEED: {sf['institution']} / {sf['name']} silent "
+                     f"{sf['days_silent']}d (normally every ~{sf['typical_gap_days']}d)")
+    for sc in d.get("stale_connections", []):
+        lines.append(f"STALE: {sc['institution']} / {sc['name']} last updated {sc['as_of']}")
+    for e in d.get("last_sync_errors", []):
+        lines.append(f"SYNC ERROR: {e}")
+    return lines
+
+
+def money(v) -> str:
+    from decimal import Decimal
+    d = Decimal(str(v))
+    return f"{'-' if d < 0 else ''}${abs(d):,.2f}"
+
+
+async def commentary(d: dict) -> str | None:
+    try:
+        from claude_agent_sdk import ClaudeAgentOptions, query
+    except ImportError:
+        print("purser-herald: claude-agent-sdk unavailable, skipping commentary",
+              file=sys.stderr)
+        return None
+    opts = ClaudeAgentOptions(system_prompt=SYSTEM_PROMPT, allowed_tools=[],
+                             max_turns=1)
+    out: list[str] = []
+    try:
+        async for msg in query(prompt=json.dumps(d, indent=2), options=opts):
+            for block in getattr(msg, "content", []) or []:
+                text = getattr(block, "text", None)
+                if text:
+                    out.append(text)
+    except Exception as exc:  # commentary is a nicety; figures are the product
+        print(f"purser-herald: commentary failed: {exc}", file=sys.stderr)
+        return None
+    return "\n".join(out).strip() or None
+
+
+def post(target: str, body: str) -> bool:
+    res = subprocess.run(
+        [str(OPENCLAW), "message", "send", "--channel", "discord",
+         "--target", target, "--message", body],
+        capture_output=True, text=True, timeout=120,
+    )
+    if res.returncode != 0:
+        print(f"purser-herald: post failed: {res.stderr.strip()}", file=sys.stderr)
+        return False
+    return True
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dry-run", action="store_true", help="never post, print instead")
+    ap.add_argument("--no-llm", action="store_true", help="figures only, no commentary")
+    args = ap.parse_args()
+
+    cfg = load_config()
+    target = (cfg.get("discord") or {}).get("target") or ""
+    want_llm = (cfg.get("herald") or {}).get("commentary", True) and not args.no_llm
+
+    d = get_digest()
+    parts = list(deterministic_lines(d))
+
+    if want_llm:
+        note = asyncio.run(commentary(d))
+        if note:
+            parts.append("")
+            parts.append(note)
+
+    body = f"[purser] {d['generated']}\n" + "\n".join(parts)
+
+    if args.dry_run or not target:
+        why = "--dry-run" if args.dry_run else "no discord.target configured"
+        print(f"--- DRY RUN ({why}) ---")
+        print(body)
+        return 0
+
+    return 0 if post(target, body) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

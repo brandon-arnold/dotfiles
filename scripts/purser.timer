@@ -1,0 +1,12 @@
+[Unit]
+Description=Daily SimpleFIN account sync
+Documentation=file:///home/brandon/scripts/purser
+
+[Timer]
+# Once a day, well inside the 24-request/day SimpleFIN quota.
+OnCalendar=*-*-* 06:30:00
+RandomizedDelaySec=30m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
