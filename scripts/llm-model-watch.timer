@@ -1,0 +1,15 @@
+[Unit]
+Description=Daily check for new local-LLM candidates (goatbox-lab)
+
+[Timer]
+# 09:15 daily -- well clear of the 02:00 image backup and 03:30 personal
+# backup windows, and late enough that a machine woken in the morning
+# still fires it the same day.
+OnCalendar=*-*-* 09:15:00
+# Machine is not always up at 09:15; catch up on next boot rather than
+# silently skipping days.
+Persistent=true
+RandomizedDelaySec=900
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,313 @@
+#!/usr/bin/env python3
+#
+# llm-mtp-bench
+#
+# Settle whether --spec-draft-n-max 3 beats 2 on THIS box, on the quant
+# actually in service, at the current llama.cpp build.
+#
+# WHY: the local bench (b9957, Q8_K_XL) found n-max 2 > 3 and measured
+# 53.5% acceptance at n=3. kyuz0's gfx1151 data (rocm-7.2.3 / vulkan-radv,
+# Q4_K_XL) finds n-max 3 > 2 in all four pairings, at 74% acceptance.
+# Both cannot be right. The two candidate explanations are the llama.cpp
+# version (b9957 -> b10068; MTP landed upstream only in May 2026, PR
+# #22673, and is still churning) and the quant (Q8 vs Q4).
+#
+# EXPERIMENTAL DESIGN: hold everything constant against the original local
+# bench except the version. Same quant (the in-service blob), same
+# -c 8192, same temp 0 / seed 42. If the result flips, it is the version.
+# Methodology mirrors kyuz0's so numbers are directly comparable: the same
+# 9 test names, n_predict=192, and output in his mtp-summary.json schema.
+# Compare against:
+#   https://kyuz0.github.io/amd-strix-halo-toolboxes/mtp-summary.json
+#
+# ⚠ STOPS llama-server.service for the duration -- a second 36 GiB
+# instance would fit in the 110 GiB pool, but sharing the GPU would
+# contaminate exactly the number being measured. The endpoint (and so
+# Hermes' default model) is DOWN while this runs. Restored on exit,
+# including on Ctrl-C or crash.
+#
+# Usage:  llm-mtp-bench [--yes] [--modes none,mtp-2,mtp-3] [--ctx 8192]
+
+import argparse
+import json
+import re
+import signal
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+UNIT = "llama-server.service"
+UNIT_PATH = Path("/etc/systemd/system/llama-server.service")
+PORT = 8099                      # not 8080 -- must not collide with the service
+OUT_DIR = Path.home() / "Dropbox/secondbrain/02_areas/infrastructure/bench"
+
+N_PREDICT = 192                  # kyuz0 uses 192; keep identical
+SEED = 42
+TEMP = 0.0
+MIN_VALID_TOKENS = 16            # below this, timing is noise (see bench_mode)
+
+# kyuz0's 9 test names, reproduced so results line up row-for-row. Prompt
+# text is ours (his is unpublished), so absolute numbers may differ
+# slightly from his -- the mode-vs-mode comparison within this run is the
+# result that matters, not a cross-machine absolute.
+PROMPTS = {
+    "code_python": "Write a Python function that merges two sorted lists into one sorted list without using sort(). Include a docstring.",
+    "code_cpp": "Write a C++17 function that reverses a singly linked list in place. Include the struct definition and a brief comment on complexity.",
+    "explain_concept": "Explain what a mixture-of-experts layer is in a transformer, and why active parameter count matters more than total parameter count for inference speed on memory-bandwidth-limited hardware.",
+    "summarize": "Summarize the tradeoffs between speculative decoding and plain autoregressive decoding for local LLM inference, in one paragraph.",
+    "qa_factual": "What is the difference between GTT memory and dedicated VRAM carve-out on an AMD APU, and why does it matter for running large models?",
+    "translation": "Translate the following into French, preserving technical terms: 'The draft model proposes several tokens which the target model then verifies in a single batched forward pass.'",
+    "creative_short": "Write a short, dry paragraph in the voice of a systems engineer who has just discovered their inference server has been silently running on CPU for three weeks.",
+    "stepwise_math": "A model has 35B total parameters and 3B active per token. Memory bandwidth is 212 GB/s. At 8-bit weights, estimate the theoretical maximum token generation rate, showing each step of the calculation.",
+    "long_code_review": "Review the following function for correctness and performance issues, listing each problem you find:\n\n"
+        + "\n".join(
+            f"def process_batch_{i}(items, cache={{}}):\n"
+            f"    results = []\n"
+            f"    for idx in range(len(items)):\n"
+            f"        item = items[idx]\n"
+            f"        if item in cache:\n"
+            f"            results.append(cache[item])\n"
+            f"        else:\n"
+            f"            value = sum([x ** 2 for x in range(item)])\n"
+            f"            cache[item] = value\n"
+            f"            results.append(value)\n"
+            f"    return results\n"
+            for i in range(6)
+        )
+        # /completion is the RAW endpoint -- no chat template is applied
+        # (--jinja only affects /v1/chat/completions). A prompt ending on
+        # a code block reads as "document finished" and the model emitted
+        # EOS after 1 token on the first run. An explicit continuation cue
+        # is required here in a way it is not for the instruction-shaped
+        # prompts above.
+        + "\n\nProblems found:\n1.",
+}
+
+MODES = {
+    "none":  ["--spec-type", "none"],
+    "mtp-2": ["--spec-type", "draft-mtp", "--spec-draft-n-max", "2"],
+    "mtp-3": ["--spec-type", "draft-mtp", "--spec-draft-n-max", "3"],
+}
+
+
+def sh(*args, check=True):
+    return subprocess.run(args, check=check, capture_output=True, text=True)
+
+
+def model_from_unit():
+    """Read --model out of the installed unit rather than hardcoding.
+
+    The path is a content hash under /var/lib/ollama/blobs, so a re-pull
+    changes it; hardcoding here would silently bench the wrong weights."""
+    try:
+        text = UNIT_PATH.read_text()
+    except OSError as exc:
+        sys.exit(f"cannot read {UNIT_PATH}: {exc}")
+    m = re.search(r"--model\s+(\S+)", text)
+    if not m:
+        sys.exit(f"no --model found in {UNIT_PATH}")
+    path = Path(m.group(1))
+    if not path.exists():
+        sys.exit(f"model blob missing: {path}\n"
+                 f"re-pulled since the unit was written? rediscover with:\n"
+                 f"  ollama show --modelfile <tag> | grep ^FROM")
+    return path
+
+
+def wait_ready(proc, timeout=600):
+    """Poll /health until the model is loaded. Fails fast if the server
+    died -- otherwise a bad flag combination looks like a slow load."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            return False
+        try:
+            with urllib.request.urlopen(
+                    f"http://127.0.0.1:{PORT}/health", timeout=5) as r:
+                if r.status == 200:
+                    return True
+        except (urllib.error.URLError, OSError, TimeoutError):
+            pass
+        time.sleep(2)
+    return False
+
+
+def run_prompt(name, text):
+    body = json.dumps({
+        "prompt": text,
+        "n_predict": N_PREDICT,
+        "temperature": TEMP,
+        "seed": SEED,
+        "cache_prompt": False,     # a warm prefix cache would fake prompt_n
+    }).encode()
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{PORT}/completion", data=body,
+        headers={"Content-Type": "application/json"})
+    t0 = time.monotonic()
+    with urllib.request.urlopen(req, timeout=900) as r:
+        data = json.load(r)
+    t = data.get("timings", {})
+    draft_n = t.get("draft_n", 0) or 0
+    accepted = t.get("draft_n_accepted", 0) or 0
+    return {
+        "name": name,
+        "wall_s": round(time.monotonic() - t0, 3),
+        "prompt_n": t.get("prompt_n"),
+        "prompt_ms": t.get("prompt_ms"),
+        "prompt_per_second": t.get("prompt_per_second"),
+        "predicted_n": t.get("predicted_n"),
+        "predicted_per_second": t.get("predicted_per_second"),
+        "draft_n": draft_n,
+        "draft_n_accepted": accepted,
+        "accept_rate": round(accepted / draft_n, 4) if draft_n else None,
+    }
+
+
+def bench_mode(mode, model, ctx):
+    cmd = ["/usr/bin/llama-server", "--model", str(model),
+           "--host", "127.0.0.1", "--port", str(PORT),
+           "--ctx-size", str(ctx),
+           "--device", "ROCm0",       # fail fast rather than fall back to CPU
+           "--n-gpu-layers", "999",
+           "--jinja", "--no-webui"] + MODES[mode]
+    print(f"\n=== {mode} ===", flush=True)
+    print("  " + " ".join(cmd[1:]), flush=True)
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.PIPE, text=True)
+    try:
+        if not wait_ready(proc):
+            err = ""
+            if proc.poll() is not None and proc.stderr:
+                err = proc.stderr.read()[-1500:]
+            print(f"  FAILED to start\n{err}", flush=True)
+            return None
+        results = []
+        for name, text in PROMPTS.items():
+            r = run_prompt(name, text)
+            acc = f"{r['accept_rate']*100:.0f}%" if r["accept_rate"] else "-"
+            print(f"  {name:<18} {r['predicted_per_second']:>6.1f} tok/s"
+                  f"  pp {r['prompt_per_second']:>7.1f}  accept {acc}", flush=True)
+            results.append(r)
+    finally:
+        proc.send_signal(signal.SIGTERM)
+        try:
+            proc.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+    # A test that emits ~1 token is degenerate: llama.cpp reports the
+    # sentinel 1000000.0 tok/s, which annihilates a mean. The first run of
+    # this script averaged it in and produced "111168 tok/s" -- absurd
+    # enough to catch, but a subtler poisoning would not have been.
+    # Exclude, and say so loudly rather than silently.
+    valid = [r for r in results
+             if r["predicted_n"] >= MIN_VALID_TOKENS
+             and r["predicted_per_second"] < 999999]
+    dropped = [r["name"] for r in results if r not in valid]
+    if dropped:
+        print(f"  ⚠ EXCLUDED (too few tokens to time): {', '.join(dropped)}",
+              flush=True)
+    if not valid:
+        print("  ⚠ no valid tests in this mode", flush=True)
+        return None
+
+    # Pooled: total tokens / total time. A mean of per-test rates would
+    # weight a 31-token test the same as a 192-token one.
+    tot_tok = sum(r["predicted_n"] for r in valid)
+    tot_sec = sum(r["predicted_n"] / r["predicted_per_second"] for r in valid)
+    tot_draft = sum(r["draft_n"] for r in valid)
+    tot_acc = sum(r["draft_n_accepted"] for r in valid)
+    return {
+        "model": model.name,
+        "toolbox": "arch-rocm-7.2.4",
+        "mode": "baseline" if mode == "none" else mode,
+        "avg_prompt_tok_s": round(sum(r["prompt_per_second"] for r in valid) / len(valid), 1),
+        "avg_tok_s": round(tot_tok / tot_sec, 2),
+        "accept_rate": round(tot_acc / tot_draft, 4) if tot_draft else None,
+        "tokens_counted": tot_tok,
+        "tests_valid": f"{len(valid)}/{len(results)}",
+        "excluded": dropped,
+        "wall_s_total": round(sum(r["wall_s"] for r in valid), 2),
+        "results": results,
+    }
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--yes", action="store_true",
+                    help="skip the confirmation that :8080 goes down")
+    ap.add_argument("--modes", default="none,mtp-2,mtp-3")
+    ap.add_argument("--ctx", type=int, default=8192,
+                    help="8192 matches the original b9957 bench; the point "
+                         "is to vary ONLY the llama.cpp version")
+    args = ap.parse_args()
+
+    modes = [m.strip() for m in args.modes.split(",") if m.strip()]
+    for m in modes:
+        if m not in MODES:
+            sys.exit(f"unknown mode {m!r}; pick from {', '.join(MODES)}")
+
+    model = model_from_unit()
+    # ~192 tokens at 43-70 tok/s is <8 s per prompt; the model load
+    # (36 GiB) dominates each mode at roughly 90 s.
+    est = len(modes) * (len(PROMPTS) * 8 + 90) / 60
+    print(f"model : {model}")
+    print(f"modes : {', '.join(modes)}   ctx: {args.ctx}")
+    print(f"llama : {sh('pacman','-Q','llama-cpp').stdout.strip()}")
+    print(f"NOTE  : {UNIT} will be STOPPED (~{est:.0f} min); "
+          f"127.0.0.1:8080 and Hermes' default model go down.")
+    if not args.yes:
+        if input("proceed? [y/N] ").strip().lower() not in ("y", "yes"):
+            sys.exit("aborted")
+
+    was_active = sh("systemctl", "is-active", UNIT, check=False).stdout.strip() == "active"
+    if was_active:
+        print(f"stopping {UNIT} ...", flush=True)
+        sh("sudo", "systemctl", "stop", UNIT)
+        time.sleep(5)   # let the 40 GiB unmap before claiming the GPU
+
+    runs = []
+    try:
+        for m in modes:
+            r = bench_mode(m, model, args.ctx)
+            if r:
+                runs.append(r)
+    finally:
+        # Restore unconditionally: Ctrl-C, crash, or clean finish. Leaving
+        # Hermes' endpoint down would be the worst possible failure here.
+        if was_active:
+            print(f"\nrestarting {UNIT} ...", flush=True)
+            sh("sudo", "systemctl", "start", UNIT, check=False)
+
+    if not runs:
+        sys.exit("no successful runs")
+
+    print(f"\n{'mode':<10} {'tok/s':>8} {'pp t/s':>9} {'accept':>8} {'valid':>7} {'vs base':>9}")
+    print("-" * 56)
+    base = next((r["avg_tok_s"] for r in runs if r["mode"] == "baseline"), None)
+    for r in runs:
+        acc = f"{r['accept_rate']*100:.1f}%" if r["accept_rate"] else "-"
+        spd = f"{r['avg_tok_s']/base:.3f}x" if base and r["mode"] != "baseline" else ""
+        print(f"{r['mode']:<10} {r['avg_tok_s']:>8.2f} {r['avg_prompt_tok_s']:>9.1f} "
+              f"{acc:>8} {r['tests_valid']:>7} {spd:>9}")
+
+    mtps = [r for r in runs if r["mode"] != "baseline"]
+    if len(mtps) > 1:
+        best = max(mtps, key=lambda r: r["avg_tok_s"])
+        print(f"\n=> fastest: {best['mode']} at {best['avg_tok_s']:.2f} tok/s")
+        print("   Compare accept_rate against the b9957 bench (53.5% at n=3)")
+        print("   and kyuz0's Q4 figure (74% at n=3) to attribute the gap.")
+
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).astimezone().strftime("%Y%m%d-%H%M")
+    out = OUT_DIR / f"mtp-bench-{stamp}.json"
+    out.write_text(json.dumps(runs, indent=1))
+    print(f"\nwrote {out}")
+
+
+if __name__ == "__main__":
+    main()

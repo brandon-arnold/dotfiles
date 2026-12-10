@@ -1,0 +1,19 @@
+[Unit]
+Description=llama-swap — single OpenAI endpoint routing to llama.cpp (goatbox-lab)
+Documentation=file:///home/brandon/.config/llama-swap/config.yaml
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# User service (runs as brandon). GPU works without root: /dev/kfd and
+# /dev/dri/renderD128 are both 0666. Reads ollama blobs (world-readable).
+ExecStart=%h/.local/bin/llama-swap -config %h/.config/llama-swap/config.yaml -listen 127.0.0.1:8080 -watch-config
+Restart=on-failure
+RestartSec=3
+# llama-swap forwards SIGTERM to its child llama-server; give the 40 GiB
+# model time to unmap before systemd escalates to SIGKILL.
+TimeoutStopSec=45
+
+[Install]
+WantedBy=default.target

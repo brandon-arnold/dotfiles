@@ -1,0 +1,19 @@
+[Unit]
+Description=Check for new local-LLM candidates worth running on goatbox-lab
+Documentation=file:///home/brandon/scripts/llm-model-watch
+Documentation=file:///home/brandon/Dropbox/secondbrain/02_areas/infrastructure/goatbox-lab-local-llm.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/home/brandon/scripts/llm-model-watch
+# Writes into ~/Dropbox/secondbrain -- must run as brandon, not root, or
+# the report lands with wrong ownership and Dropbox sync gets confused.
+User=brandon
+Group=brandon
+Nice=19
+IOSchedulingClass=idle
+# Read-only HTTP against huggingface.co; a hung connection must not wedge
+# the timer. Each request already has its own 30s timeout.
+TimeoutStartSec=600

@@ -1,0 +1,316 @@
+#!/usr/bin/env python3
+#
+# llm-model-watch
+#
+# Daily check for new open-weight models worth running on goatbox-lab.
+#
+# WHY THIS EXISTS: the failure mode is not missing information, it is
+# never being prompted to re-examine a working setup. The Qwen3.6 switch
+# (2026-07-19, +38% throughput over a year-old roster) happened because a
+# friend made an offhand remark, not because anything here noticed. This
+# is the trigger that should have existed.
+#
+# Polls the newest GGUF uploads from the active quantizer orgs, applies
+# the screening criteria below, and appends anything that survives to
+#   ~/Dropbox/secondbrain/02_areas/infrastructure/goatbox-lab-model-candidates.md
+#
+# SCREENING CRITERIA (see goatbox-lab-local-llm.md "Dense vs MoE"): this box is
+# memory-bandwidth-starved (212 GB/s unified LPDDR5X), so decode speed
+# tracks ACTIVE parameters, not total. Total size sets VRAM; active size
+# sets speed. General leaderboards rank by quality alone and will always
+# put a 40B-active model above a 3B-active one -- exactly backwards for
+# a purchasing decision here. Hence hard gates on architecture, not score.
+#
+# Hard gates (binary, reliable):
+#   - MoE architecture
+#   - native MTP / nextn head   (worth 1.3-1.9x on gfx1151)
+#   - at least one quant <= 70 GiB  (110 GiB pool, minus ~40 GiB resident)
+#   - >= 64K context            (Hermes needs it for tool use)
+# Reported but NOT gated: active-parameter estimate. The estimate from
+# expert ratios undercounts badly (Qwen3.6-35B-A3B computes to ~1.5B vs
+# its real 3B, because attention and shared experts are always active),
+# so a shaky number must not silently drop a candidate. Explicit "A<n>B"
+# in the model name IS trustworthy and IS gated, at <= 10B.
+#
+# stdlib only -- no `requests` on this box, and a watcher that breaks on
+# a dependency upgrade is worse than no watcher.
+#
+# Read-only against the network. Never raises: a failed poll logs and
+# exits 0 so a transient outage does not mail systemd failure noise.
+
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+# --- configuration ---------------------------------------------------
+
+QUANTIZER_ORGS = ["unsloth", "bartowski", "mradermacher"]
+
+# Highest signal per request of anything tested: sorted by createdAt, this
+# surfaces a model at the moment it becomes locally runnable, typically
+# days before any roundup article mentions it.
+HF_API = "https://huggingface.co/api/models"
+
+MAX_PER_ORG = 20          # newest N repos to consider per org per run
+MAX_SIZE_GIB = 70.0       # must have >= 1 quant under this
+MIN_CONTEXT = 65536       # Hermes tool-use floor
+MAX_ACTIVE_B = 10.0       # only gated when the name states it explicitly
+
+STATE_FILE = Path.home() / ".local/state/llm-model-watch/seen.json"
+REPORT = (Path.home() / "Dropbox/secondbrain/02_areas/infrastructure"
+          / "goatbox-lab-model-candidates.md")
+
+UA = "llm-model-watch/1.0 (goatbox-lab; personal model tracker)"
+TIMEOUT = 30
+
+GIB = 1024 ** 3
+
+# Config keys that mark a Mixture-of-Experts model. Vendors disagree on
+# naming; check all of them.
+MOE_KEYS = ("num_experts", "num_local_experts", "n_routed_experts",
+            "num_experts_per_tok", "moe_num_experts")
+
+# Config keys that mark a usable MTP / next-token-prediction head.
+MTP_KEYS = ("mtp_num_hidden_layers", "num_nextn_predict_layers",
+            "nextn_predict_layers", "mtp_num_layers")
+
+
+def log(msg):
+    """Journal-visible. systemd captures stdout for Type=oneshot."""
+    print(f"llm-model-watch: {msg}", flush=True)
+
+
+def get_json(url):
+    """GET and parse JSON. Returns None on any failure -- callers treat
+    a miss as 'unknown', never as 'disqualified'."""
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+            return json.load(resp)
+    except (urllib.error.URLError, urllib.error.HTTPError,
+            json.JSONDecodeError, TimeoutError, OSError) as exc:
+        log(f"fetch failed {url}: {exc}")
+        return None
+
+
+def load_state():
+    try:
+        return set(json.loads(STATE_FILE.read_text())["seen"])
+    except (FileNotFoundError, KeyError, json.JSONDecodeError):
+        return set()
+
+
+def save_state(seen):
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    # Unbounded growth is the only real leak here; 5000 ids is ~200 KB and
+    # far more history than the dedupe actually needs.
+    STATE_FILE.write_text(json.dumps({"seen": sorted(seen)[-5000:]}, indent=1))
+
+
+def newest_gguf_repos(org):
+    url = (f"{HF_API}?author={org}&filter=gguf&sort=createdAt"
+           f"&direction=-1&limit={MAX_PER_ORG}")
+    data = get_json(url)
+    if not isinstance(data, list):
+        return []
+    return [m["id"] for m in data if isinstance(m, dict) and "id" in m]
+
+
+SPLIT_RE = re.compile(r"-\d{5}-of-\d{5}\.gguf$")
+
+
+def smallest_quant_gib(detail):
+    """Smallest complete quant in the repo, in GiB.
+
+    Two traps, both hit during testing on Qwen3.6-35B-A3B-MTP-GGUF:
+      - `mmproj-*.gguf` are vision projectors, not models. Naively taking
+        the smallest .gguf returned 0.84 GiB for a 35B model.
+      - Large quants are SPLIT across `-00001-of-0000N.gguf` parts, so a
+        single part understates the real footprint. Group and sum."""
+    groups = {}
+    for s in detail.get("siblings", []):
+        name = s.get("rfilename", "")
+        if not name.endswith(".gguf"):
+            continue
+        if "mmproj" in name.rsplit("/", 1)[-1].lower():
+            continue
+        size = s.get("size") or 0
+        if size <= 0:
+            continue
+        groups.setdefault(SPLIT_RE.sub("", name), 0)
+        groups[SPLIT_RE.sub("", name)] += size
+    return min(groups.values()) / GIB if groups else None
+
+
+def flatten_config(cfg):
+    """Merge nested sub-configs up to the top level.
+
+    Multimodal models (Qwen3.6, Qwen3.5, Gemma 4 -- i.e. everything worth
+    finding) put the language-model fields under `text_config`, leaving
+    only vision tokens and `model_type` at the top. Reading the top level
+    alone rejected EVERY candidate including the current daily driver, and
+    did so silently: the watcher would have reported nothing forever and
+    looked like it was working."""
+    if not isinstance(cfg, dict):
+        return {}
+    flat = dict(cfg)
+    for key in ("text_config", "language_config", "llm_config", "decoder"):
+        sub = cfg.get(key)
+        if isinstance(sub, dict):
+            # Sub-config wins: its max_position_embeddings et al. are the
+            # language model's, which is what every gate here is about.
+            flat.update(sub)
+    return flat
+
+
+def base_model_of(detail):
+    """Resolve the GGUF repo back to the source repo that carries
+    config.json. cardData.base_model is the reliable route -- the name
+    alone does not encode the upstream org."""
+    card = detail.get("cardData") or {}
+    base = card.get("base_model")
+    if isinstance(base, list):
+        base = base[0] if base else None
+    return base if isinstance(base, str) else None
+
+
+def stated_active_b(repo_id):
+    """Parse an explicit 'A<n>B' active-parameter marker from the name,
+    e.g. Qwen3.6-35B-A3B -> 3.0. Trustworthy when present; absent for
+    models that don't use the convention (Ornith-1.0-35B)."""
+    m = re.search(r"[-_]A(\d+(?:\.\d+)?)B", repo_id, re.IGNORECASE)
+    return float(m.group(1)) if m else None
+
+
+def evaluate(repo_id):
+    """Apply the screening criteria. Returns a dict if it clears every hard
+    gate, else None."""
+    detail = get_json(f"{HF_API}/{repo_id}?blobs=true")
+    if not detail:
+        return None
+
+    # Gate: explicit active-param count, when the name states one.
+    active = stated_active_b(repo_id)
+    if active is not None and active > MAX_ACTIVE_B:
+        return None
+
+    # Gate: size.
+    size = smallest_quant_gib(detail)
+    if size is None or size > MAX_SIZE_GIB:
+        return None
+
+    base = base_model_of(detail)
+    cfg = None
+    for src in (base, repo_id):
+        if src:
+            raw = get_json(f"https://huggingface.co/{src}/raw/main/config.json")
+            if raw:
+                cfg = flatten_config(raw)
+                break
+    if not cfg:
+        return None
+
+    # Gate: MoE.
+    experts = next((cfg[k] for k in MOE_KEYS if k in cfg), None)
+    if experts is None:
+        return None
+
+    # Gate: MTP. Config is authoritative; the "-MTP" name suffix alone is
+    # not (ollama-era experience: the suffix marked no real capability).
+    has_mtp = any(k in cfg for k in MTP_KEYS)
+    if not has_mtp:
+        return None
+
+    # Gate: context.
+    ctx = cfg.get("max_position_embeddings") or 0
+    if ctx < MIN_CONTEXT:
+        return None
+
+    return {
+        "id": repo_id,
+        "base": base or "unknown",
+        "arch": cfg.get("model_type", "unknown"),
+        "active_b": active,
+        "experts": experts,
+        "experts_per_tok": cfg.get("num_experts_per_tok"),
+        "ctx": ctx,
+        "smallest_gib": round(size, 1),
+        "license": (detail.get("cardData") or {}).get("license", "unknown"),
+        "downloads": detail.get("downloads", 0),
+    }
+
+
+def render(hits, now):
+    lines = [f"\n## {now:%Y-%m-%d} — {len(hits)} candidate(s)\n"]
+    for h in hits:
+        active = f"{h['active_b']}B active" if h["active_b"] else "active: unstated"
+        ratio = (f"{h['experts_per_tok']}/{h['experts']} experts"
+                 if h["experts_per_tok"] else f"{h['experts']} experts")
+        lines += [
+            f"### [{h['id']}](https://huggingface.co/{h['id']})\n",
+            f"- Arch `{h['arch']}` · {ratio} · **{active}**",
+            f"- Base: `{h['base']}` · license `{h['license']}`",
+            f"- Context {h['ctx'] // 1024}K · smallest quant **{h['smallest_gib']} GiB**"
+            f" · {h['downloads']:,} downloads",
+            "- MTP head present in config ✓",
+            "- [ ] benched against `qwen3.6-35b-mtp`\n",
+        ]
+    return "\n".join(lines)
+
+
+def main():
+    seen = load_state()
+    first_run = not seen
+    hits, checked = [], 0
+
+    for org in QUANTIZER_ORGS:
+        for repo_id in newest_gguf_repos(org):
+            if repo_id in seen:
+                continue
+            seen.add(repo_id)
+            # A cold start would evaluate (and report) the entire recent
+            # backlog. Record it as seen, report nothing, start clean.
+            if first_run:
+                continue
+            checked += 1
+            hit = evaluate(repo_id)
+            if hit:
+                hits.append(hit)
+
+    save_state(seen)
+
+    if first_run:
+        log(f"first run — baselined {len(seen)} repos, reporting nothing")
+        return
+
+    log(f"checked {checked} new repo(s), {len(hits)} passed screening")
+    if not hits:
+        return
+
+    now = datetime.now(timezone.utc).astimezone()
+    if not REPORT.exists():
+        REPORT.write_text(
+            "# goatbox-lab — Model Candidates\n\n"
+            "Auto-appended by `~/scripts/llm-model-watch` (daily timer).\n"
+            "Only models meeting all the screening criteria appear here: MoE,\n"
+            "native MTP head, a quant under 70 GiB, and 64K+ context.\n"
+            "See `goatbox-lab-local-llm.md` for why those are the gates.\n\n"
+            "A listing here means *worth benching*, *not* worth switching to.\n"
+            "Nothing is a candidate until it beats `qwen3.6-35b-mtp` on this box.\n"
+        )
+    with REPORT.open("a") as fh:
+        fh.write(render(hits, now))
+    log(f"appended {len(hits)} candidate(s) to {REPORT}")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:  # never fail the timer over a bad poll
+        log(f"unexpected error: {exc}")
+        sys.exit(0)
