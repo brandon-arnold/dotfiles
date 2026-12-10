@@ -1,0 +1,24 @@
+[[ $- != *i* ]] && return
+
+if [ -f ~/.bna-private/secret-env ]; then . ~/.bna-private/secret-env; fi
+
+[[ $TERM == "tramp" ]] && unsetopt zle && PS1='$ ' && return
+
+alias ls='ls --color=auto'
+PS1='[\u@\h \W]\$ '
+
+export TERM=xterm-256color
+
+export MAKEFLAGS="-j$(nproc)"
+
+export HISTCONTROL=ignorespace
+
+export GDK_SCALE=1
+export GDK_DPI_SCALE=1
+export QT_AUTO_SCREEN_SCALE_FACTOR=1
+
+export QSYS_ROOTDIR="/home/brandon/opt/altera/17.0lite/quartus/sopc_builder/bin"
+
+
+# Added by Antigravity CLI installer
+export PATH="/home/brandon/.local/bin:$PATH"
