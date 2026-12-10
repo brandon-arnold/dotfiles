@@ -1,14 +1,22 @@
 #!/usr/bin/env python3
 """omi-export — mirror Omi's raw transcripts into ~/Dropbox/Omi Logs as Markdown.
 
-Pulls conversations (with full per-segment transcripts), memories, and action
-items from the Omi Developer API and writes them as plain Markdown files.
-Files are content-addressed by hash: a file is only rewritten when its rendered
-content actually changed, so Dropbox is not re-syncing the archive every hour.
+Pulls conversations (with full per-segment transcripts), memories, action
+items, and Omi's daily summaries from the Omi Developer API and writes them as
+plain Markdown files. Files are content-addressed by hash: a file is only
+rewritten when its rendered content actually changed, so Dropbox is not
+re-syncing the archive every hour.
 
-Note there is NO raw audio to export — Omi discards recordings after
-processing, so "raw" here means the unabridged transcript text, not source
-audio.
+How conversations are walked: the list is paged by cursor WITHOUT transcripts
+(the only combination the cursor supports, and the only walk that returns each
+conversation exactly once — offset paging over the transcript list repeats
+rows). A transcript is then fetched per conversation, only when the
+conversation is new or its list metadata changed. A full run also re-fetches
+the VERIFY_PER_RUN least-recently-checked conversations, which catches edits
+that leave the metadata untouched (a renamed speaker).
+
+The Developer API exposes no audio; "raw" here means the unabridged transcript
+text. Pendant audio is archived separately (S3, bna-omi-audio).
 
 Layout:
     ~/Dropbox/Omi Logs/
@@ -16,14 +24,17 @@ Layout:
       memories/YYYY-MM.md
       action-items/YYYY-MM.md
       daily/YYYY-MM-DD.md          index of that day's conversations
+      daily-summaries/YYYY-MM-DD.md   Omi's own recap of the day
 
 Usage:
-    omi-export              incremental (stops once pages are all unchanged)
-    omi-export --full       walk the entire history
+    omi-export              incremental (stops once list pages are all known)
+    omi-export --full       walk the entire list, plus the rolling re-check
     omi-export --dry-run    report what would change, write nothing
 
 Auth: ~/.bna-private/omi-dev-key (an omi_dev_... key; web app -> Developer).
-Design doc: ~/Dropbox/secondbrain/01_projects/ai_wearables/README.md
+Design doc: ~/Dropbox/secondbrain/02_areas/sb-body-tech/omi-pendant.md
+
+OMI_EXPORT_OUT / OMI_EXPORT_STATE override the archive and state paths (testing).
 """
 
 from __future__ import annotations
@@ -31,35 +42,58 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
 API = "https://api.omi.me/v1/dev"
 KEY_FILE = Path("~/.bna-private/omi-dev-key").expanduser()
-OUT = Path("~/Dropbox/Omi Logs").expanduser()
-STATE = Path("~/.local/state/omi-export/state.json").expanduser()
+OUT = Path(os.environ.get("OMI_EXPORT_OUT", "~/Dropbox/Omi Logs")).expanduser()
+STATE = Path(os.environ.get("OMI_EXPORT_STATE",
+                            "~/.local/state/omi-export/state.json")).expanduser()
 PAGE = 100
-# Stop after this many consecutive pages whose files are all already current.
+LIST_PAGE = 200          # conversation list without transcripts
+# Incremental runs stop after this many consecutive list pages with nothing
+# new or changed.
 QUIET_PAGES = 2
+# Memories and action items are fetched in pages this large. Offset paging at
+# 100 a page is not usable for either: rows repeat and go missing between
+# pages (the action-item walk returned 311 distinct items out of 726).
+BIG_PAGE = 1000
+# The memory list is cut short when the server runs out of time (header
+# x-omi-list-truncated); a retry usually returns it whole.
+MEMORY_TRIES = 3
+# Action items are fetched one creation month at a time, from this month on.
+FIRST_MONTH = "2026-08"
+# Full runs re-fetch this many of the least-recently-checked transcripts.
+VERIFY_PER_RUN = 150
+# List fields that identify a conversation's state. All are returned
+# identically by the list (with or without transcripts) and the detail route.
+META_FIELDS = ("created_at", "started_at", "finished_at", "language", "source",
+               "structured", "folder_id", "folder_name", "geolocation",
+               "person_ids")
 
 
 def log(stage: str, msg: str) -> None:
     print(f"[{stage}] {msg}", flush=True)
 
 
-def get(path: str, key: str, **params) -> list | dict:
-    qs = "&".join(f"{k}={v}" for k, v in params.items())
+def get_h(path: str, key: str, **params) -> tuple[list | dict, dict]:
+    """GET returning (body, lower-cased response headers)."""
+    qs = urllib.parse.urlencode(params)
     url = f"{API}{path}" + (f"?{qs}" if qs else "")
     req = urllib.request.Request(url, headers={"Authorization": f"Bearer {key}"})
     for attempt in range(4):
         try:
-            with urllib.request.urlopen(req, timeout=30) as r:
-                return json.loads(r.read())
+            with urllib.request.urlopen(req, timeout=60) as r:
+                return (json.loads(r.read()),
+                        {k.lower(): v for k, v in r.headers.items()})
         except urllib.error.HTTPError as e:
             if e.code == 429 and attempt < 3:      # documented 100 req/min
                 wait = 2 ** attempt * 5
@@ -72,7 +106,16 @@ def get(path: str, key: str, **params) -> list | dict:
                 time.sleep(2 ** attempt)
                 continue
             raise
-    return []
+    return [], {}
+
+
+def get(path: str, key: str, **params) -> list | dict:
+    return get_h(path, key, **params)[0]
+
+
+def meta_hash(c: dict) -> str:
+    blob = json.dumps({k: c.get(k) for k in META_FIELDS}, sort_keys=True)
+    return hashlib.sha256(blob.encode()).hexdigest()[:16]
 
 
 def local(ts: str | None) -> datetime | None:
@@ -158,7 +201,11 @@ def render_month(kind: str, items: list[dict], month: str) -> str:
         by_day.setdefault(d.strftime("%Y-%m-%d") if d else "unknown", []).append(it)
     for day in sorted(by_day, reverse=True):
         out += [f"## {day}", ""]
-        for it in by_day[day]:
+        # Fixed order: the server's order changes from call to call, which
+        # would rewrite the file every run.
+        for it in sorted(by_day[day], key=lambda i: (i.get("created_at") or "",
+                                                     i.get("id") or ""),
+                         reverse=True):
             if kind == "Memories":
                 tags = ", ".join(it.get("tags") or [])
                 line = f"- ({it.get('category','?')}) {it.get('content','').strip()}"
@@ -190,6 +237,64 @@ def render_daily(day: str, convs: list[dict]) -> str:
         if stru.get("overview"):
             out += [stru["overview"], ""]
         out += [f"[full transcript](../{rel})", ""]
+    return "\n".join(out)
+
+
+def render_summary(s: dict) -> str:
+    """Omi's own recap of one day (GET /user/daily-summaries)."""
+    def ref(it: dict, k: str = "conversation_id") -> str:
+        return f"  `{it[k][:8]}`" if it.get(k) else ""
+
+    out = [f"# {s.get('day_emoji') or ''} {s.get('date')} — "
+           f"{s.get('headline') or 'Daily summary'}".replace("#  ", "# "), ""]
+    st = s.get("stats") or {}
+    out += [f"- **Conversations:** {st.get('total_conversations', '-')} "
+            f"({st.get('total_duration_minutes', '-')} min)",
+            f"- **Action items:** {st.get('action_items_count', '-')}",
+            f"- **Memories created:** {st.get('memories_created', '-')}",
+            f"- **Summary ID:** `{s.get('id')}`", ""]
+    if s.get("overview"):
+        out += ["## Overview", "", s["overview"].strip(), ""]
+    if s.get("highlights"):
+        out += ["## Highlights", ""]
+        for h in s["highlights"]:
+            ids = " ".join(f"`{i[:8]}`" for i in h.get("conversation_ids") or [])
+            out.append(f"- {h.get('emoji') or ''} **{h.get('topic') or ''}** — "
+                       f"{(h.get('summary') or '').strip()}"
+                       + (f"  {ids}" if ids else ""))
+        out.append("")
+    if s.get("decisions_made"):
+        out += ["## Decisions", ""]
+        out += [f"- {(d.get('decision') or '').strip()}{ref(d)}"
+                for d in s["decisions_made"]] + [""]
+    if s.get("action_items"):
+        out += ["## Action items", ""]
+        for a in s["action_items"]:
+            done = "x" if a.get("completed") else " "
+            pri = f" ({a['priority']})" if a.get("priority") else ""
+            out.append(f"- [{done}] {(a.get('description') or '').strip()}{pri}"
+                       f"{ref(a, 'source_conversation_id')}")
+        out.append("")
+    if s.get("unresolved_questions"):
+        out += ["## Unresolved questions", ""]
+        out += [f"- {(q.get('question') or '').strip()}{ref(q)}"
+                for q in s["unresolved_questions"]] + [""]
+    if s.get("knowledge_nuggets"):
+        out += ["## Knowledge nuggets", ""]
+        out += [f"- {(n.get('insight') or '').strip()}{ref(n)}"
+                for n in s["knowledge_nuggets"]] + [""]
+    if s.get("memories_learned"):
+        out += ["## Memories learned", ""]
+        out += [f"- ({m.get('category') or '?'}) {(m.get('content') or '').strip()}"
+                for m in s["memories_learned"]] + [""]
+    if s.get("locations"):
+        out += ["## Locations", ""]
+        for loc in s["locations"]:
+            t = local(loc.get("time"))
+            where = loc.get("address") or (f"{loc.get('latitude'):.5f}, "
+                                           f"{loc.get('longitude'):.5f}")
+            out.append(f"- {t.strftime('%H:%M') if t else '--:--'} {where}{ref(loc)}")
+        out.append("")
     return "\n".join(out)
 
 
@@ -225,52 +330,205 @@ def main() -> int:
             log("state", "unreadable state file; treating as first run")
 
     written = 0
-    by_day: dict[str, list[dict]] = {}
+    conv = state.setdefault("conv", {})   # id -> {"m": meta hash, "p": path, "v": checked}
+    files = state.setdefault("files", {})
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    throttled = False
+
+    def fetch(cid: str) -> bool | None:
+        """Fetch one transcript and write its file. True/False = file written
+        or already current; None = could not fetch (left for the next run)."""
+        nonlocal throttled
+        if throttled:
+            return None
+        try:
+            c = get(f"/user/conversations/{cid}", key, include_transcript="true")
+        except urllib.error.HTTPError as e:
+            if e.code == 404:              # deleted between list and fetch
+                return None
+            if e.code == 429:              # budget spent; the rest waits
+                throttled = True
+                log("rate", "transcript budget exhausted; remaining "
+                            "conversations wait for the next run")
+                return None
+            raise
+        if not isinstance(c, dict) or not c.get("id"):
+            return None
+        # The list is the authority for metadata: for an untitled conversation
+        # the detail route answers "Recording · 7:03 PM" where the list gives
+        # the title Omi shows. Take only the transcript from the detail.
+        c.update({k: listed[cid].get(k) for k in META_FIELDS})
+        path = conversation_path(c)
+        wrote = write_if_changed(path, render_conversation(c), state, args.dry_run)
+        # A retitled or re-timed conversation gets a new file name; remove the
+        # file it had before, so the archive holds one file per conversation.
+        prev = (conv.get(cid) or {}).get("p")
+        if prev and prev != str(path.relative_to(OUT)) and not args.dry_run:
+            old = OUT / prev
+            if old.is_file() and f"`{cid}`" in old.read_text(errors="replace"):
+                old.unlink()
+                files.pop(prev, None)
+                log("conversations", f"replaced {prev}")
+        if not args.dry_run:
+            conv[cid] = {"m": meta_hash(c), "p": str(path.relative_to(OUT)),
+                         "v": now}
+        return wrote
+
+    # 1. Walk the list by cursor, metadata only. Newest first.
+    listed: dict[str, dict] = {}
+    todo: list[str] = []
+    seeded = 0
     quiet = 0
-    offset = 0
-    total = 0
+    cursor = None
+    complete = False
     while True:
-        page = get("/user/conversations", key, limit=PAGE, offset=offset,
-                   include_transcript="true")
+        params = {"limit": LIST_PAGE}
+        if cursor:
+            params["cursor"] = cursor
+        page, hdr = get_h("/user/conversations", key, **params)
         if not isinstance(page, list) or not page:
+            complete = True
             break
-        total += len(page)
-        changed_here = 0
+        stale_here = 0
         for c in page:
-            st = local(c.get("started_at")) or local(c.get("created_at"))
-            if st:
-                by_day.setdefault(st.strftime("%Y-%m-%d"), []).append(c)
-            if write_if_changed(conversation_path(c), render_conversation(c),
-                                state, args.dry_run):
-                changed_here += 1
-        written += changed_here
-        log("conversations", f"offset {offset}: {len(page)} fetched, "
-                             f"{changed_here} new/changed")
-        quiet = quiet + 1 if changed_here == 0 else 0
+            cid = c.get("id")
+            if not cid or cid in listed:
+                continue
+            listed[cid] = c
+            mh = meta_hash(c)
+            rel = str(conversation_path(c).relative_to(OUT))
+            known = conv.get(cid)
+            if known and known.get("m") == mh and (OUT / known["p"]).exists():
+                continue
+            if not known and rel in files and (OUT / rel).exists():
+                # Exported before this state existed, and the file for exactly
+                # this title and start time is on disk: adopt it. "v" stays
+                # empty so the rolling re-check reaches it first.
+                if not args.dry_run:
+                    conv[cid] = {"m": mh, "p": rel, "v": ""}
+                seeded += 1
+                continue
+            todo.append(cid)
+            stale_here += 1
+        log("conversations", f"list page: {len(page)} listed, "
+                             f"{stale_here} new/changed")
+        quiet = quiet + 1 if stale_here == 0 else 0
+        cursor = hdr.get("x-omi-next-cursor")
+        if not cursor or hdr.get("x-omi-has-more") != "true":
+            complete = True
+            break
         if not args.full and quiet >= QUIET_PAGES:
-            log("conversations", "pages are current; stopping early "
+            log("conversations", "list pages are current; stopping early "
                                  "(use --full to walk everything)")
             break
-        # Advance by what the server actually returned, never by the limit we
-        # asked for: with include_transcript=true it caps pages at 25 whatever
-        # `limit` says, and trusting our own number stops the walk at page one.
-        offset += len(page)
+    if seeded:
+        log("conversations", f"adopted {seeded} already-exported conversation(s)")
 
+    # 2. Fetch transcripts for what is new or changed, oldest first so a
+    #    throttled run leaves the newest (still settling) for next time.
+    fetched = 0
+    for cid in reversed(todo):
+        res = fetch(cid)
+        if res is None:
+            continue
+        fetched += 1
+        written += bool(res)
+    log("conversations", f"{len(listed)} listed, {fetched}/{len(todo)} "
+                         f"transcript(s) fetched, {written} file(s) "
+                         f"{'would change' if args.dry_run else 'written'}")
+
+    # 3. Full runs: re-check the least-recently-verified transcripts.
+    if args.full and complete and not args.dry_run:
+        fresh = set(todo)
+        queue = sorted((cid for cid in listed if cid in conv and cid not in fresh),
+                       key=lambda cid: conv[cid].get("v") or "")[:VERIFY_PER_RUN]
+        rechecked = changed = 0
+        for cid in queue:
+            res = fetch(cid)
+            if res is None:
+                continue
+            rechecked += 1
+            changed += bool(res)
+        written += changed
+        log("verify", f"{rechecked} transcript(s) re-checked, {changed} changed")
+
+    # Daily indexes. An early-stopped walk has only part of its oldest day,
+    # so that day is left to the next full run.
+    by_day: dict[str, list[dict]] = {}
+    for c in listed.values():
+        st = local(c.get("started_at")) or local(c.get("created_at"))
+        if st:
+            by_day.setdefault(st.strftime("%Y-%m-%d"), []).append(c)
+    if not complete and by_day:
+        del by_day[min(by_day)]
+    total = len(listed)
     for day, convs in by_day.items():
         if write_if_changed(OUT / "daily" / f"{day}.md",
                             render_daily(day, convs), state, args.dry_run):
             written += 1
 
-    for kind, path_seg, endpoint in (("Memories", "memories", "/user/memories"),
-                                     ("Action items", "action-items",
-                                      "/user/action-items")):
-        items, offset = [], 0
-        while True:
-            page = get(endpoint, key, limit=PAGE, offset=offset)
-            if not isinstance(page, list) or not page:
+    # Omi's daily summaries (its own recap of each day).
+    summaries, offset = [], 0
+    while True:
+        page = get("/user/daily-summaries", key, limit=PAGE, offset=offset)
+        page = page.get("summaries") if isinstance(page, dict) else None
+        if not page:
+            break
+        summaries += page
+        offset += len(page)
+        if len(page) < PAGE or not args.full:
+            break
+    n_sum = 0
+    for s in summaries:
+        if s.get("date") and write_if_changed(
+                OUT / "daily-summaries" / f"{s['date']}.md",
+                render_summary(s), state, args.dry_run):
+            n_sum += 1
+    written += n_sum
+    log("daily-summaries", f"{len(summaries)} summary(ies), {n_sum} "
+                           f"{'would change' if args.dry_run else 'written'}")
+
+    def all_memories() -> list[dict]:
+        seen: dict[str, dict] = {}
+        for _ in range(MEMORY_TRIES):
+            offset, whole = 0, True
+            while True:
+                page, hdr = get_h("/user/memories", key, limit=BIG_PAGE,
+                                  offset=offset)
+                if not isinstance(page, list) or not page:
+                    break
+                for it in page:
+                    seen[it["id"]] = it
+                if hdr.get("x-omi-has-more") != "true":
+                    break
+                whole = False             # truncated: carry on from where it stopped
+                offset = int(hdr.get("x-omi-next-offset") or offset + len(page))
+            if whole:
                 break
-            items += page
-            offset += len(page)   # server may cap the page below our limit
+        return list(seen.values())
+
+    def all_action_items() -> list[dict]:
+        seen: dict[str, dict] = {}
+        y, m = (int(x) for x in FIRST_MONTH.split("-"))
+        today = datetime.now(timezone.utc)
+        while (y, m) <= (today.year, today.month):
+            ny, nm = (y + 1, 1) if m == 12 else (y, m + 1)
+            page = get("/user/action-items", key, limit=BIG_PAGE,
+                       start_date=f"{y}-{m:02d}-01T00:00:00Z",
+                       end_date=f"{ny}-{nm:02d}-01T00:00:00Z")
+            if isinstance(page, list):
+                if len(page) >= BIG_PAGE:
+                    log("action-items", f"{y}-{m:02d} filled a whole page; "
+                                        "some items may be missing")
+                for it in page:
+                    seen[it["id"]] = it
+            y, m = ny, nm
+        return list(seen.values())
+
+    for kind, path_seg, fetch_all in (("Memories", "memories", all_memories),
+                                      ("Action items", "action-items",
+                                       all_action_items)):
+        items = fetch_all()
         months: dict[str, list[dict]] = {}
         for it in items:
             d = local(it.get("created_at"))
