@@ -100,6 +100,11 @@ def get_h(path: str, key: str, **params) -> tuple[list | dict, dict]:
                 log("rate", f"429 on {path}; sleeping {wait}s")
                 time.sleep(wait)
                 continue
+            if e.code in (500, 502, 503, 504) and attempt < 3:   # Omi gateway hiccups
+                wait = 2 ** attempt * 10
+                log("retry", f"{e.code} on {path}; sleeping {wait}s")
+                time.sleep(wait)
+                continue
             raise
         except (urllib.error.URLError, TimeoutError):
             if attempt < 3:
