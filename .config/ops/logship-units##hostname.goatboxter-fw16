@@ -9,3 +9,4 @@ user:zn-fpga-ws-report.service
 system:personal-backup.service
 system:system-image-backup.service
 system:system-backup-nas-sync.service
+user:ops-probe-auth.service

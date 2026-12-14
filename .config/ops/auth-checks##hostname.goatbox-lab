@@ -1,0 +1,5 @@
+# Credentials ops-probe-auth exercises on this machine, one check per line.
+claude-login
+aws-credentials
+dropbox-link
+hermes-anthropic-key

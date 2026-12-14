@@ -1,0 +1,6 @@
+[Unit]
+Description=Credential probe: exercise stored logins and keys, report to Axiom
+
+[Service]
+Type=oneshot
+ExecStart=%h/scripts/ops-probe-auth

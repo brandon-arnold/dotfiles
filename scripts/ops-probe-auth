@@ -1,0 +1,140 @@
+#!/bin/bash
+# ops-probe-auth -- exercise each stored credential that unattended work depends
+# on and report to Axiom (bna-ops-events, system "auth") whether it still works:
+#
+#     <check>   ok | fail     one event per credential
+#     probe     ok            the probe itself ran to the end
+#
+# A credential that expires does not stop the service holding it; the service
+# stays "up" and every call it makes is refused. This is the check for that.
+# Each check makes one cheap, read-only call with the credential. Details never
+# carry a secret, an account name or an email address.
+#
+#   ops-probe-auth                 run the checks listed in ~/.config/ops/auth-checks
+#   ops-probe-auth <check> ...     run only these
+#
+# Checks: claude-login  aws-credentials  dropbox-link  lpass  axiom-builder-keys
+#         hermes-anthropic-key
+# Run hourly by ops-probe-auth.timer. Detectors are in Axiom.
+
+export PATH="${HOME}/.local/bin:${HOME}/.npm-packages/bin:/usr/local/bin:/usr/bin:/bin"
+EMIT="$(dirname "$(readlink -f "$0")")/ops-emit"
+HOST=$(cat /proc/sys/kernel/hostname)
+KEYS="${HOME}/.bna-private/axiom-bna"
+
+RESULT=fail; DETAIL=''
+
+check_claude-login() {   # the claude.ai login the service agents and Claude Code run on
+    local out
+    out=$(timeout 45 claude auth status 2>/dev/null)
+    read -r RESULT DETAIL < <(python3 -c '
+import json, sys
+try:
+    d = json.loads(sys.argv[1])
+except Exception:
+    print("fail claude auth status gave no answer"); sys.exit()
+if d.get("loggedIn"):
+    exp, left = d.get("loginExpiresAt"), None
+    try:
+        import datetime
+        left = (datetime.datetime.fromisoformat(exp.replace("Z", "+00:00")) - datetime.datetime.now(datetime.timezone.utc)).total_seconds() / 3600
+    except Exception:
+        pass
+    if left is not None and left < 48:   # two days of notice before the agents lose it
+        print("fail login expires in %d h (%s): run claude auth login" % (left, exp))
+    else:
+        print("ok", d.get("authMethod"), d.get("subscriptionType"), "login expires", exp)
+else:
+    print("fail not logged in")' "${out}")
+}
+
+check_aws-credentials() {   # the default AWS identity: voice queue, agent runner, deploys
+    local out
+    if out=$(timeout 45 aws sts get-caller-identity --query Arn --output text 2>&1); then
+        RESULT=ok; DETAIL="identity ${out##*/}"
+    else
+        RESULT=fail; DETAIL=$(tail -n 1 <<<"${out}" | cut -c1-300)
+    fi
+}
+
+check_dropbox-link() {   # the Dropbox client is running and linked to the account
+    local st
+    st=$(python3 -c '
+import os, socket
+s = socket.socket(socket.AF_UNIX); s.settimeout(10)
+s.connect(os.path.expanduser("~/.dropbox/command_socket"))
+s.sendall(b"get_dropbox_status\ndone\n")
+lines = s.recv(4096).decode().split("\n")
+print(" ".join(l.split("\t", 1)[1] for l in lines if l.startswith("status\t")).replace("\t", "; ") or "Up to date")' 2>&1 | tail -n 1 | cut -c1-200)
+    case "${st}" in
+        *[Ll]ink*|*[Ss]ign\ in*|*"isn't running"*|*Error*|*rror:*|*refused*|*"No such file"*|'')
+            RESULT=fail; DETAIL="${st:-no answer from the Dropbox client}" ;;
+        *)  RESULT=ok; DETAIL="${st}" ;;
+    esac
+}
+
+check_lpass() {   # the LastPass command-line session
+    if timeout 20 lpass status -q >/dev/null 2>&1; then
+        RESULT=ok; DETAIL='logged in'
+    else
+        RESULT=fail; DETAIL='not logged in: run lpass login'
+    fi
+}
+
+http_code() {   # http_code <url> ; header lines on stdin, so a key is never in argv
+    curl -sS -o /dev/null -w '%{http_code}' --max-time 20 -H @- "$1" 2>/dev/null
+}
+
+check_axiom-builder-keys() {   # the keys that create monitors and dashboards
+    local f code bad='' n=0
+    for f in "${KEYS}"/*-builder-api-key; do
+        [ -r "${f}" ] || continue
+        n=$((n + 1))
+        code=$(printf 'Authorization: Bearer %s\n' "$(tr -d '\n' < "${f}")" | http_code https://api.axiom.co/v1/datasets)
+        [ "${code}" = 200 ] || bad="${bad} $(basename "${f}" -api-key):HTTP-${code:-none}"
+    done
+    if [ "${n}" -eq 0 ]; then RESULT=fail; DETAIL="no builder key in ${KEYS}"
+    elif [ -n "${bad}" ]; then RESULT=fail; DETAIL="refused:${bad}"
+    else RESULT=ok; DETAIL="${n} keys accepted"; fi
+}
+
+check_hermes-anthropic-key() {   # the API key the Hermes gateway triages alerts with
+    local key code
+    key=$(sed -n 's/^ANTHROPIC_API_KEY=//p' "${HOME}/.hermes/.env" 2>/dev/null | tail -n 1 | tr -d "\"'\n")
+    if [ -z "${key}" ]; then RESULT=fail; DETAIL='no ANTHROPIC_API_KEY in ~/.hermes/.env'; return; fi
+    code=$(printf 'x-api-key: %s\nanthropic-version: 2023-06-01\n' "${key}" | http_code 'https://api.anthropic.com/v1/models?limit=1')
+    if [ "${code}" = 200 ]; then RESULT=ok; DETAIL='key accepted'
+    else RESULT=fail; DETAIL="HTTP ${code:-none} from api.anthropic.com"; fi
+}
+
+if [ $# -gt 0 ]; then checks=("$@")
+else mapfile -t checks < <(grep -v '^\s*\(#\|$\)' "${HOME}/.config/ops/auth-checks" 2>/dev/null); fi
+
+for c in "${checks[@]}"; do
+    RESULT=fail; DETAIL=''
+    if declare -F "check_${c}" >/dev/null; then "check_${c}"; else DETAIL='unknown check'; fi
+    "${EMIT}" auth "${c}" "${RESULT}" "${DETAIL}"
+    echo "${c}: ${RESULT} ${DETAIL}"
+done
+
+# Last, the key every event on this machine is sent with. If Axiom refuses it,
+# nothing above arrived and nothing here can say so through Axiom. The lab going
+# silent trips MACHINE QUIET; a sleeping laptop is expected to be silent, so say
+# it straight to the alert channel, once a day.
+code=$(printf 'Authorization: Bearer %s\nContent-Type: application/json\n' \
+        "$(tr -d '\n' < "${KEYS}/${HOST}-bna-logger-api-key" 2>/dev/null)" |
+       curl -sS -o /dev/null -w '%{http_code}' --max-time 20 -H @- -X POST \
+        -d "[{\"host\":\"${HOST}\",\"system\":\"auth\",\"job\":\"probe\",\"result\":\"ok\",\"detail\":\"${#checks[@]} checks run\"}]" \
+        https://api.axiom.co/v1/datasets/bna-ops-events/ingest 2>/dev/null)
+echo "probe: ingest HTTP ${code}"
+case "${code}" in 401|403)
+    hook="${HOME}/.bna-private/axiom-discord-webhook"
+    stamp="${XDG_STATE_HOME:-${HOME}/.local/state}/ops-probe-auth-key-alert"
+    if [ -r "${hook}" ] && [ -z "$(find "${stamp}" -mmin -1440 2>/dev/null)" ]; then
+        python3 -c 'import json,sys; print(json.dumps({"content": sys.argv[1]}))' \
+            "**Triggered: Axiom logger key REFUSED on ${HOST}** (HTTP ${code}). Nothing this machine reports is reaching Axiom, so none of its detectors can fire. Key file: ~/.bna-private/axiom-bna/${HOST}-bna-logger-api-key" |
+            curl -sS -o /dev/null --max-time 20 -H 'Content-Type: application/json' -d @- "$(tr -d '\n' < "${hook}")" &&
+            mkdir -p "$(dirname "${stamp}")" && touch "${stamp}"
+    fi ;;
+esac
+exit 0

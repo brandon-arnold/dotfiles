@@ -1,0 +1,9 @@
+[Unit]
+Description=Credential probe every hour
+
+[Timer]
+OnCalendar=*:10
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target
