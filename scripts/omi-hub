@@ -493,6 +493,8 @@ class RingRoute:
     utterance pick it instead:
 
       a journal word   -> the rest is a journal entry for omi-yeoman
+      a log word       -> the rest is appended, verbatim, to the day's
+                          activity-log file (mechanical, no agent)
       a project word   -> the rest is a command for that omi-agent project
       anything else    -> the whole utterance is a command for the default
                           project
@@ -516,6 +518,10 @@ class RingRoute:
         self.commands = commands
         self.ack = r.get("ack", False)
         self.journal_words = self._phrases(r.get("journal_words", []))
+        self.log_words = self._phrases(r.get("log_words", []))
+        self.log_dir = os.path.expanduser(
+            r.get("activity_log_dir", "~/Dropbox/Activity Log"))
+        self.recent_log = OrderedDict()
         self.project_words = {}
         for proj, words in (r.get("project_words", {}) or {}).items():
             if proj in commands.allowed:
@@ -551,6 +557,44 @@ class RingRoute:
                 return text[pos:].lstrip(self._TRIM)
         return None
 
+    def _handle_log(self, text, now, dedup=True):
+        """Append one line to the day's activity-log file, mechanically — no
+        agent in the loop, so the lane behaves the same every time. Same file
+        and format as Muse's standing job (secondbrain/_muse-activity-log.md):
+        one file per local day, `- HH:MM — <what he said>`, append-only."""
+        if not text:
+            log("ring", "log word with nothing after it, dropped")
+            return False
+        key = normalize(text)
+        last = self.recent_log.get(key)
+        if dedup and last is not None and now - last < self.commands.dedup_window:
+            log("ring", f"duplicate log line within {now - last:.0f}s, ignored")
+            return False
+        self.recent_log[key] = now
+        while len(self.recent_log) > 64:
+            self.recent_log.popitem(last=False)
+        lt = time.localtime(now)
+        day = time.strftime("%Y-%m-%d", lt)
+        path = os.path.join(self.log_dir, day + ".md")
+        os.makedirs(self.log_dir, exist_ok=True)
+        head = ""
+        try:
+            size = os.path.getsize(path)
+            if size:
+                with open(path, "rb") as f:
+                    f.seek(-1, os.SEEK_END)
+                    if f.read(1) != b"\n":   # another writer's partial line
+                        head = "\n"
+            else:
+                head = f"# {day}\n\n"
+        except OSError:
+            head = f"# {day}\n\n"
+        with open(path, "a") as f:
+            f.write(f"{head}- {time.strftime('%H:%M', lt)} — {text}\n")
+        log("ring", f"activity log + {len(text)} chars -> {day}.md")
+        ops_event("ring-log-appended", "ok", f"{len(text)} chars")
+        return True
+
     def _remember(self, iid, now, lane):
         self.seen[iid] = {"at": round(now, 3), "lane": lane}
         while len(self.seen) > self.ledger_cap:
@@ -579,6 +623,9 @@ class RingRoute:
             ok = self.commands.handle_journal(
                 env, {"text": rest}, now, source="stream-ring", label="ring",
                 cid=("ring-" + safe) if safe else None, dedup=not iid)
+        elif (rest := self._after(text, self.log_words)) is not None:
+            lane = "activity-log"
+            ok = self._handle_log(rest, now, dedup=not iid)
         else:
             lane, body = self.commands.default_project, text
             for proj, phrases in self.project_words.items():
@@ -1160,6 +1207,8 @@ def selftest():
                 "command": {"dedup_seconds": 90},
                 "ring": {"ledger": rd + "/ledger.json",
                          "journal_words": ["alpha", "alpha entry"],
+                         "log_words": ["charlie", "charlie entry"],
+                         "activity_log_dir": rd + "/alog",
                          "project_words": {"host": ["bravo"],
                                            "nonsense": ["zulu"]}}}
         rr = RingRoute(rcfg, CommandRoute(rcfg))
@@ -1206,6 +1255,43 @@ def selftest():
         assert rr.handle(renv, {"text": "Bravo, uptime",
                                 "interaction_id": "i-6"}, 16.0) == "host"
         assert count("agent") == na + 1
+        # ── log word -> the day's activity log, verbatim, no agent ──
+        nj, na = count("journal"), count("agent")
+        assert rr.handle(renv, {"text": "Charlie. Breakfast: two eggs.",
+                                "interaction_id": "i-10"}, 30.0) == "activity-log"
+        assert (count("journal"), count("agent")) == (nj, na), \
+            "a log entry must NOT reach an agent"
+        days = sorted(os.listdir(rd + "/alog"))
+        assert len(days) == 1, days
+        apath, day = os.path.join(rd, "alog", days[0]), days[0][:-3]
+        body = open(apath).read()
+        assert body.startswith(f"# {day}\n\n"), body
+        assert re.search(r"^- \d\d:\d\d \u2014 Breakfast: two eggs\.$",
+                         body, re.M), body
+        # a second entry appends, the title is not repeated, longer phrase wins
+        assert rr.handle(renv, {"text": "charlie entry: lunch, one sandwich",
+                                "interaction_id": "i-11"}, 31.0) == "activity-log"
+        body = open(apath).read()
+        assert body.count(f"# {day}") == 1
+        assert body.rstrip().endswith("\u2014 lunch, one sandwich"), body
+        # redelivered interaction never appends twice
+        n_lines = body.count("\n")
+        assert rr.handle(renv, {"text": "Charlie. Breakfast: two eggs.",
+                                "interaction_id": "i-10"}, 32.0) is None
+        # a log word with nothing after it files nothing
+        assert rr.handle(renv, {"text": "Charlie.",
+                                "interaction_id": "i-12"}, 33.0) is None
+        assert open(apath).read().count("\n") == n_lines
+        # no id -> the identical-text window still applies
+        assert rr.handle(renv, {"text": "charlie walked the dog"},
+                         40.0) == "activity-log"
+        assert rr.handle(renv, {"text": "charlie walked the dog"}, 40.5) is None
+        # the same entry carrying ids is two honest entries, not a duplicate
+        assert rr.handle(renv, {"text": "Charlie ate an apple",
+                                "interaction_id": "i-13"}, 41.0) == "activity-log"
+        assert rr.handle(renv, {"text": "Charlie ate an apple",
+                                "interaction_id": "i-14"}, 41.5) == "activity-log"
+        assert open(apath).read().count("\u2014 ate an apple") == 2
         # the ledger survives a restart
         rr2 = RingRoute(rcfg, CommandRoute(rcfg))
         assert rr2.handle(renv, {"text": "alpha again",
