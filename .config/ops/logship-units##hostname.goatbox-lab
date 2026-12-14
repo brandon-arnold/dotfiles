@@ -20,3 +20,4 @@ user:zn-ops-pgdump.service
 user:ops-probe-health-auto-export.service
 system:personal-backup.service
 system:system-image-backup.service
+user:ops-probe-auth.service

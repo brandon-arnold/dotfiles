@@ -124,6 +124,7 @@ def hourly(cfg):
     last = json.load(open(sf)) if os.path.exists(sf) else {}
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M")
     new = []
+    failed = []   # channels whose export errored (an expired Discord token lands here)
     for name, (cid, login) in CHANNELS.items():
         if name not in last:
             print(f"{name}: no starting point in {sf}; skipped")
@@ -137,6 +138,7 @@ def hourly(cfg):
                 os.remove(path)
             if r.returncode and "no messages" not in (r.stdout + r.stderr).lower():
                 print(f"{name}: export failed: {(r.stdout + r.stderr)[-300:]}")
+                failed.append(name)
             continue
         last[name] = max(msgs, key=lambda m: int(m["id"]))["id"]
         new.append(path)
@@ -157,6 +159,10 @@ def hourly(cfg):
         hits = watch("alerts", *new)
         if hits:
             notify(cfg, "**MechMarket want-list hit**\n" + hits)
+    if failed:
+        # Exit non-zero so the run is reported to Axiom as failed: a Discord token
+        # that stops working must not look like an hour with nothing for sale.
+        sys.exit(f"export failed for: {', '.join(failed)}")
 
 
 def daily(cfg):

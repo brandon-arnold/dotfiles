@@ -47,6 +47,11 @@ if [ "$status" = "connected" ]; then
     fails=0; alerted=0
 else
     fails=$((fails + 1))
+    # Tell Axiom this run did not find a working bridge: the script exits 0
+    # either way, so without the mark a logged-out bridge would read as ok.
+    mark="bridge status ${status}"
+    tail -n 6 "$LOG" 2>/dev/null | grep -q "Logged out" && mark="WhatsApp logged the bridge out; needs re-linking"
+    "$(dirname "$(readlink -f "$0")")/ops-emit" --mark whatsapp-bridge-check.service fail "$mark"
     if [ "$fails" -ge 2 ] && { [ "$alerted" -eq 0 ] || [ $((now - alerted)) -ge 86400 ]; }; then
         why="status ${status}"
         tail -n 6 "$LOG" 2>/dev/null | grep -q "Logged out" \

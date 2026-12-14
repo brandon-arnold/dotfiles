@@ -1,0 +1,21 @@
+#!/bin/bash
+# ops-probe-purser -- after each purser sync, report to Axiom whether every
+# synced account is still being refreshed. A bank login that SimpleFIN can no
+# longer use normally fails the sync itself (exit 1, reported by ops-emit); this
+# catches the quieter case, a sync that says ok while an account has stopped
+# updating. Emits purser/connections fresh|stale. Names institutions only,
+# never balances. Run from purser.service ExecStopPost.
+EMIT="$(dirname "$(readlink -f "$0")")/ops-emit"
+out=$(/usr/bin/uv run --script /home/brandon/scripts/purser digest --json 2>/dev/null | python3 -c "
+import json, sys
+d = json.load(sys.stdin)
+stale = sorted({(x.get(\"institution\") or \"?\") + \" since \" + str(x.get(\"as_of\")) for x in d[\"stale_connections\"]})
+print(\"stale\" if stale else \"fresh\")
+print((\"not refreshed in 3 days: \" + \"; \".join(stale)) if stale else \"%d accounts, all refreshed within 3 days\" % d[\"account_count\"])
+" 2>/dev/null)
+if [ -z "${out}" ]; then
+    "${EMIT}" purser connections fail "could not read purser digest"
+else
+    "${EMIT}" purser connections "$(sed -n 1p <<<"${out}")" "$(sed -n 2p <<<"${out}")"
+fi
+exit 0
