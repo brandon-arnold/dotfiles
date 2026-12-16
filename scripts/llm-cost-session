@@ -1,0 +1,58 @@
+#!/usr/bin/env python3
+"""llm-cost-session -- Claude Code SessionStart hook: tell Axiom which project a session is in.
+
+Claude's own cost events carry a session id but no folder. This sends one
+"session_project" event (session id, project name) through the local collector
+(ops-llm-collector.service) to dataset bna-ops-llm, where queries join the two.
+Only the project's name is sent, never a path or anything from the conversation.
+Prints nothing and never fails: a monitoring outage must not touch a session.
+"""
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.request
+
+URL = "http://127.0.0.1:4318/v1/logs"
+
+
+def project(cwd):
+    """Name of the repository (its main checkout, for a worktree) or top folder."""
+    home = os.path.expanduser("~")
+    try:
+        r = subprocess.run(["git", "-C", cwd, "rev-parse", "--path-format=absolute",
+                            "--git-common-dir"], capture_output=True, text=True, timeout=2)
+        d = r.stdout.strip()
+        if r.returncode == 0 and d:
+            return os.path.basename(os.path.dirname(d) if os.path.basename(d) == ".git" else d)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    if cwd == home:
+        return "home"
+    if not cwd.startswith(home + "/"):
+        return "tmp" if cwd.startswith("/tmp") else "other"
+    parts = cwd[len(home) + 1:].split("/")
+    if len(parts) > 1 and parts[0] in ("Dropbox", "src", "temp", ".cache"):
+        return parts[1]
+    return parts[0]
+
+
+def main():
+    h = json.load(sys.stdin)
+    attrs = {"event.name": "session_project", "session.id": h["session_id"],
+             "project": project(os.path.realpath(h.get("cwd") or os.getcwd()))}
+    body = {"resourceLogs": [{"scopeLogs": [{"logRecords": [{
+        "timeUnixNano": str(time.time_ns()),
+        "body": {"stringValue": "session_project"},
+        "attributes": [{"key": k, "value": {"stringValue": v}} for k, v in attrs.items()],
+    }]}]}]}
+    urllib.request.urlopen(urllib.request.Request(
+        URL, json.dumps(body).encode(), {"Content-Type": "application/json"}), timeout=2).read()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        pass

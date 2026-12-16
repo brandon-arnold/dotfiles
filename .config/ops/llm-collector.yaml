@@ -1,5 +1,6 @@
 # LLM cost events -> Axiom dataset bna-ops-llm.
-# Keeps only api_request events, and only the fields listed below: the raw events
+# Keeps Claude's api_request events and the session_project events sent by
+# ~/scripts/llm-cost-session, and only the fields listed below: the raw events
 # also carry the account email and the account and organization ids.
 receivers:
   otlp:
@@ -12,7 +13,7 @@ processors:
     error_mode: ignore
     logs:
       log_record:
-        - 'attributes["event.name"] == nil or attributes["event.name"] != "api_request"'
+        - 'attributes["event.name"] == nil or (attributes["event.name"] != "api_request" and attributes["event.name"] != "session_project")'
   transform/fields:
     error_mode: propagate
     log_statements:
@@ -22,13 +23,16 @@ processors:
           - set(attributes["host.name"], "${env:OPS_HOST}")
       - context: log
         statements:
-          - keep_matching_keys(attributes, "^(event\\.name|session\\.id|prompt\\.id|request_id|app\\.entrypoint|anthropic\\.(provider|plan)|model|canonical_model|(input|output|cache_read|cache_creation|cache_creation_5m|cache_creation_1h)_tokens|cost_usd|duration_ms|ttft_ms|speed|query_source|cache_outcome|cache_ttl)$")
+          - keep_matching_keys(attributes, "^(event\\.name|session\\.id|prompt\\.id|request_id|app\\.entrypoint|anthropic\\.(provider|plan)|model|canonical_model|(input|output|cache_read|cache_creation|cache_creation_5m|cache_creation_1h)_tokens|cost_usd|duration_ms|ttft_ms|speed|query_source|cache_outcome|cache_ttl|project)$")
+          # A tagged job names itself. Anything else is an interactive session, or an untagged script.
+          - set(resource.attributes["bna.system"], "interactive") where resource.attributes["bna.system"] == nil and attributes["event.name"] == "api_request" and attributes["app.entrypoint"] == "cli"
+          - set(resource.attributes["bna.system"], "untagged") where resource.attributes["bna.system"] == nil and attributes["event.name"] == "api_request"
   batch:
     timeout: 5s
 
 extensions:
   bearertokenauth/axiom:
-    filename: /home/brandon/.bna-private/axiom-bna/goatbox-lab-bna-logger-api-key
+    filename: /home/brandon/.bna-private/axiom-bna/${env:OPS_HOST}-bna-logger-api-key
   file_storage:
     directory: /home/brandon/.local/state/ops-llm-collector
 

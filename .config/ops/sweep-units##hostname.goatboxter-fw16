@@ -5,3 +5,4 @@ paseo.service
 hermes-gateway.service
 openclaw-gateway.service
 ops-logship.service
+ops-llm-collector.service

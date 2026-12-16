@@ -10,3 +10,4 @@ system:personal-backup.service
 system:system-image-backup.service
 system:system-backup-nas-sync.service
 user:ops-probe-auth.service
+user:ops-llm-collector.service
