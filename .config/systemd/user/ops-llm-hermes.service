@@ -1,0 +1,7 @@
+[Unit]
+Description=Report the cost of Hermes' model calls to Axiom (bna-ops-llm)
+
+[Service]
+Type=oneshot
+ExecStart=%h/scripts/ops-llm-hermes
+ExecStopPost=%h/scripts/ops-emit --systemd llm-cost %n

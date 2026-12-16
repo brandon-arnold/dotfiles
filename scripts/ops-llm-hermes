@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""ops-llm-hermes -- report what Hermes' model calls cost to Axiom (dataset bna-ops-llm).
+
+Hermes keeps running totals per session, model and task in ~/.hermes/state.db.
+This sends the growth of each total since the last run, through the local collector
+(ops-llm-collector.service). Run every 15 minutes by ops-llm-hermes.timer. The state
+file advances only after the collector has accepted a batch, so a run that finds it
+down loses nothing. The first run only records the starting totals.
+
+Cost is Hermes' own list-price estimate. Its side calls (approvals, titles) carry no
+estimate; PRICES fills in the models listed there, and anything else is sent with
+tokens but no cost (pricing = "none").
+"""
+import glob
+import json
+import os
+import sqlite3
+import sys
+import time
+import urllib.request
+
+URL = "http://127.0.0.1:4318/v1/logs"
+HERMES = os.path.expanduser("~/.hermes")
+STATE = os.path.expanduser("~/.local/state/ops-llm-hermes.json")
+# USD per million tokens: input, output, cache read, cache write.
+PRICES = {"claude-opus-4-8": (5.0, 25.0, 0.5, 6.25)}
+TOKENS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")
+FIELDS = ("api_call_count", *TOKENS, "estimated_cost_usd")
+QUERY = f"""
+  select u.session_id, u.model, u.billing_provider, u.billing_mode, u.task, u.last_seen,
+         s.source, s.display_name, {", ".join("u." + f for f in FIELDS)}
+  from session_model_usage u left join sessions s on s.id = u.session_id"""
+
+
+def billing(provider, mode, cost):
+    if "subscription" in mode or provider in ("openai-codex", "xai-oauth"):
+        return "subscription"
+    return "api" if provider in ("anthropic", "nous") or cost else "unknown"
+
+
+def project(source, display):
+    """'#axiom-bna' for a Discord channel, else 'cli', 'whatsapp', ..."""
+    if source == "discord" and "#" in (display or ""):
+        return "#" + display.rsplit("#", 1)[1].strip()
+    return source or "unknown"
+
+
+def value(v):
+    if isinstance(v, int):
+        return {"intValue": v}
+    return {"doubleValue": v} if isinstance(v, float) else {"stringValue": str(v)}
+
+
+def record(row, delta):
+    cost, pricing = delta["estimated_cost_usd"], "hermes"
+    if not cost:
+        p = PRICES.get(row["model"])
+        cost = sum(delta[t] * rate for t, rate in zip(TOKENS, p)) / 1e6 if p else None
+        pricing = "table" if p else "none"
+    attrs = {"event.name": "usage", "session.id": row["session_id"],
+             "model": row["model"].rsplit("/", 1)[-1][:60],
+             "query_source": row["task"] or "main", "project": project(row["source"], row["display_name"]),
+             "requests": delta["api_call_count"], "input_tokens": delta["input_tokens"],
+             "output_tokens": delta["output_tokens"], "cache_read_tokens": delta["cache_read_tokens"],
+             "cache_creation_tokens": delta["cache_write_tokens"], "pricing": pricing,
+             "billing": billing(row["billing_provider"], row["billing_mode"], cost)}
+    if cost is not None:
+        attrs["cost_usd"] = float(cost)
+    return {"timeUnixNano": str(int((row["last_seen"] or time.time()) * 1e9)),
+            "body": {"stringValue": "usage"},
+            "attributes": [{"key": k, "value": value(v)} for k, v in attrs.items()]}
+
+
+def main():
+    first = not os.path.exists(STATE)
+    old = {} if first else json.load(open(STATE))
+    new, records = dict(old), []
+    for db in [f"{HERMES}/state.db", *glob.glob(f"{HERMES}/profiles/*/state.db")]:
+        if not os.path.exists(db):
+            continue
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=20)
+        con.row_factory = sqlite3.Row
+        for row in con.execute(QUERY):
+            key = "|".join((db, row["session_id"], row["model"], row["billing_provider"],
+                            row["billing_mode"], row["task"]))
+            now = [row[f] or 0 for f in FIELDS]
+            was = old.get(key, [0] * len(FIELDS))
+            new[key] = now
+            delta = {f: max(0, n - w) for f, n, w in zip(FIELDS, now, was)}
+            if not first and any(delta.values()):
+                records.append(record(row, delta))
+        con.close()
+    if records:
+        body = {"resourceLogs": [{
+            "resource": {"attributes": [{"key": "bna.system", "value": {"stringValue": "hermes"}}]},
+            "scopeLogs": [{"logRecords": records}]}]}
+        urllib.request.urlopen(urllib.request.Request(
+            URL, json.dumps(body).encode(), {"Content-Type": "application/json"}), timeout=15).read()
+    tmp = STATE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(new, f)
+    os.replace(tmp, STATE)
+    print(f"{'starting totals recorded' if first else 'sent'}: {len(new) if first else len(records)} rows")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

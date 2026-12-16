@@ -22,3 +22,4 @@ system:personal-backup.service
 system:system-image-backup.service
 user:ops-probe-auth.service
 user:ops-llm-collector.service
+user:ops-llm-hermes.service
