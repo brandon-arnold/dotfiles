@@ -1,0 +1,14 @@
+[Unit]
+Description=ops-llm-collector - LLM cost events to Axiom dataset bna-ops-llm
+Documentation=file:///home/brandon/Dropbox/secondbrain/02_areas/infrastructure/monitoring.md
+
+[Service]
+Type=simple
+Environment=OPS_HOST=%H
+ExecStart=%h/opt/otelcol/otelcol-contrib --config %h/.config/ops/llm-collector.yaml
+Restart=always
+RestartSec=10
+MemoryMax=300M
+
+[Install]
+WantedBy=default.target

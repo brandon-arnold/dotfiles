@@ -10,3 +10,4 @@ openclaw-gateway.service
 llama-swap.service
 dropbox.service
 ops-logship.service
+ops-llm-collector.service

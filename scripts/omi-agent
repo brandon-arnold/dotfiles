@@ -249,6 +249,9 @@ class OmiAgent:
             # SDK default is 1 MiB per JSON message on the CLI stream; a Read
             # of any scanned PDF overflows it and kills the whole session.
             max_buffer_size=self.cfg.get("max_buffer_bytes", 64 * 1024 * 1024),
+            # Splits this service's cost by project in Axiom (bna-ops-llm).
+            env={"OTEL_RESOURCE_ATTRIBUTES":
+                 f"bna.system=omi-agent,bna.project={project}"},
         )
 
     async def _ensure_client(self, project: str = "host") -> ClaudeSDKClient:

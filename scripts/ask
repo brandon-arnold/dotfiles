@@ -188,6 +188,13 @@ def ask_claude(prompt, new=False):
     env = dict(os.environ)
     for k in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"):
         env.pop(k, None)
+    # Report this call's cost to Axiom (bna-ops-llm) on machines that have the collector.
+    try:
+        with open(os.path.expanduser("~/.config/ops/llm-telemetry.env")) as f:
+            env.update(l.strip().split("=", 1) for l in f if "=" in l and not l.startswith("#"))
+        env["OTEL_RESOURCE_ATTRIBUTES"] = "bna.system=ask"
+    except OSError:
+        pass
     os.makedirs(CACHE, exist_ok=True)
 
     def run(sid, resume):
