@@ -34,8 +34,9 @@ are the ones system work here normally lands in:
 | `02_areas/infrastructure/networking.md`        | nftables, iwd/NM, .bant hosts                           |
 | `03_resources/tools/scripts-inventory.md`      | what the scripts in this directory are                  |
 
-Tasks from this project go to `~/Dropbox/Documents/EmacsOrg/agenda/personal.org`
-under `* IT`, tagged `:IT:`. The skill covers the rest of the routing.
+Tasks from this project go to secondbrain: this week's to `00_focus.md`, follow-ups to the
+**Open** section of the page that owns the subject (usually one of those above). The skill
+covers the rest of the routing.
 
 ## Memory here is a local cache; shared memory is secondbrain
 
