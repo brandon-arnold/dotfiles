@@ -1,0 +1,11 @@
+[Unit]
+Description=Save Oura ring data to ~/Dropbox/Oura
+StartLimitIntervalSec=3h
+StartLimitBurst=5
+
+[Service]
+Type=oneshot
+ExecStart=%h/scripts/oura-export
+TimeoutStartSec=15min
+Restart=on-failure
+RestartSec=10min

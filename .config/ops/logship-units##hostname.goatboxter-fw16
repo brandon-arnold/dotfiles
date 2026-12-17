@@ -12,3 +12,4 @@ system:system-backup-nas-sync.service
 user:ops-probe-auth.service
 user:ops-llm-collector.service
 user:ops-llm-hermes.service
+user:oura-export.service

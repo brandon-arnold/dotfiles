@@ -1,0 +1,301 @@
+#!/usr/bin/env python3
+"""oura-export — mirror the full Oura record into ~/Dropbox/Oura as raw JSON.
+
+Pulls every v2 usercollection route from the Oura API and writes the documents
+exactly as Oura returns them. A file is rewritten only when its content
+changed, so Dropbox is not re-syncing the archive on every run.
+
+Layout:
+    ~/Dropbox/Oura/
+      personal_info.json
+      ring_configuration.json
+      <route>/YYYY-MM.json         documents for that month, sorted by day then id
+      heartrate/YYYY-MM-DD.json    samples for that UTC day
+      ring_battery_level/YYYY-MM-DD.json
+
+Usage:
+    oura-export --setup     one-time: prompt for the client id and secret, store them
+    oura-export --login     one-time: authorize in the browser, store tokens
+    oura-export             incremental: re-pull the last LOOKBACK days
+    oura-export --full      pull everything since --since (default 2026-11-01)
+    oura-export --dry-run   report what would change, write nothing
+
+Auth: OAuth2 only (Oura ended personal tokens in December 2025).
+    ~/.bna-private/oura-client          JSON {"client_id": ..., "client_secret": ...}
+    ~/.local/state/oura-export/token.json   access + refresh token
+The refresh token is single-use and replaced on every refresh, so this must
+run on ONE host only; a second host would invalidate the first one's token.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import getpass
+import hashlib
+import http.server
+import json
+import os
+import secrets
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+
+API = "https://api.ouraring.com"
+AUTHORIZE = "https://cloud.ouraring.com/oauth/authorize"
+TOKEN_URL = f"{API}/oauth/token"
+REDIRECT = "http://localhost:8765/callback"
+UA = "oura-export/1.0"
+CLIENT_FILE = Path("~/.bna-private/oura-client").expanduser()
+TOKEN_FILE = Path("~/.local/state/oura-export/token.json").expanduser()
+OUT = Path("~/Dropbox/Oura").expanduser()
+LOOKBACK = 10          # days re-pulled on an incremental run; Oura revises recent days
+CHUNK = 60             # days per request (Oura suggests 1-3 months)
+SAMPLE_CHUNK = 29      # Oura refuses more than 30 days per request on the sampled routes
+DEFAULT_SINCE = "2026-11-01"
+
+# Routes queried with start_date/end_date; documents carry "day" (or a start day).
+DATED = [
+    "daily_activity", "daily_cardiovascular_age", "daily_readiness",
+    "daily_resilience", "daily_sleep", "daily_spo2", "daily_stress",
+    "enhanced_tag", "rest_mode_period", "session", "sleep", "sleep_time",
+    "vO2_max", "workout",
+]
+# Routes queried with start_datetime/end_datetime; samples carry "timestamp".
+SAMPLED = ["heartrate", "ring_battery_level"]
+
+
+def log(stage: str, msg: str) -> None:
+    print(f"[{stage}] {msg}", flush=True)
+
+
+def write_private(path: Path, obj: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(obj, f)
+    os.replace(tmp, path)
+
+
+# ---------------------------------------------------------------- auth
+
+def client() -> dict:
+    if not CLIENT_FILE.exists():
+        sys.exit(f"missing {CLIENT_FILE}: JSON with client_id and client_secret")
+    return json.loads(CLIENT_FILE.read_text())
+
+
+def setup() -> None:
+    cid = input("Client ID: ").strip()
+    sec = getpass.getpass("Client secret (not shown): ").strip()
+    if not cid or not sec:
+        sys.exit("nothing saved: both values are needed")
+    write_private(CLIENT_FILE, {"client_id": cid, "client_secret": sec})
+    log("setup", f"saved to {CLIENT_FILE}")
+
+
+def token_request(form: dict) -> dict:
+    c = client()
+    form = {**form, "client_id": c["client_id"], "client_secret": c["client_secret"]}
+    req = urllib.request.Request(
+        TOKEN_URL, data=urllib.parse.urlencode(form).encode(),
+        headers={"Content-Type": "application/x-www-form-urlencoded", "User-Agent": UA})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            tok = json.load(r)
+    except urllib.error.HTTPError as e:
+        sys.exit(f"token request failed: HTTP {e.code} {e.read().decode()[:300]}")
+    tok["expires_at"] = time.time() + int(tok.get("expires_in", 0))
+    write_private(TOKEN_FILE, tok)          # the old refresh token is now dead
+    return tok
+
+
+def login() -> None:
+    c = client()
+    state = secrets.token_urlsafe(16)
+    verifier = secrets.token_urlsafe(48)
+    challenge = base64.urlsafe_b64encode(
+        hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+    url = AUTHORIZE + "?" + urllib.parse.urlencode({
+        "response_type": "code", "client_id": c["client_id"],
+        "redirect_uri": REDIRECT, "state": state,
+        "code_challenge": challenge, "code_challenge_method": "S256"})
+    got: dict = {}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            got.update(urllib.parse.parse_qsl(urllib.parse.urlparse(self.path).query))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"oura-export: authorized. You can close this tab.")
+
+        def log_message(self, *a):
+            pass
+
+    print("Open this in a browser and approve:\n\n" + url + "\n")
+    srv = http.server.HTTPServer(("127.0.0.1", 8765), Handler)
+    srv.timeout = 600
+    while "code" not in got and "error" not in got:
+        srv.handle_request()
+    srv.server_close()
+    if got.get("error") or got.get("state") != state:
+        sys.exit(f"authorization failed: {got}")
+    token_request({"grant_type": "authorization_code", "code": got["code"],
+                   "redirect_uri": REDIRECT, "code_verifier": verifier})
+    log("login", f"tokens stored in {TOKEN_FILE}")
+
+
+def access_token() -> str:
+    if not TOKEN_FILE.exists():
+        sys.exit("not authorized yet: run oura-export --login")
+    tok = json.loads(TOKEN_FILE.read_text())
+    if tok.get("expires_at", 0) - time.time() < 300:
+        tok = token_request({"grant_type": "refresh_token",
+                             "refresh_token": tok["refresh_token"]})
+        log("auth", "access token refreshed")
+    return tok["access_token"]
+
+
+# ---------------------------------------------------------------- fetch
+
+def get(path: str, tok: str, **params) -> dict:
+    url = f"{API}/v2/usercollection/{path}"
+    if params:
+        url += "?" + urllib.parse.urlencode(params)
+    req = urllib.request.Request(
+        url, headers={"Authorization": f"Bearer {tok}", "User-Agent": UA})
+    for attempt in range(5):
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            if e.code == 429:
+                time.sleep(int(e.headers.get("Retry-After", 2 ** attempt * 5)))
+                continue
+            if e.code >= 500 and attempt < 4:
+                time.sleep(2 ** attempt)
+                continue
+            raise
+    raise RuntimeError(f"gave up on {url}")
+
+
+def collect(route: str, tok: str, **params) -> list:
+    docs, nxt = [], None
+    while True:
+        page = get(route, tok, **params, **({"next_token": nxt} if nxt else {}))
+        docs += page.get("data", [])
+        nxt = page.get("next_token")
+        if not nxt:
+            return docs
+
+
+def chunks(start: date, end: date, days: int = CHUNK):
+    while start <= end:
+        stop = min(start + timedelta(days=days - 1), end)
+        yield start, stop
+        start = stop + timedelta(days=1)
+
+
+# ---------------------------------------------------------------- store
+
+def save(path: Path, obj, dry: bool) -> bool:
+    text = json.dumps(obj, indent=1, sort_keys=True, ensure_ascii=False) + "\n"
+    if path.exists() and path.read_text() == text:
+        return False
+    if not dry:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(text)
+        os.replace(tmp, path)
+    return True
+
+
+def doc_day(d: dict) -> str:
+    for k in ("day", "start_day", "start_date", "start_time", "start_datetime", "timestamp"):
+        if d.get(k):
+            return str(d[k])[:10]
+    return "undated"
+
+
+def merge(route: str, docs: list, bucket_len: int, dry: bool) -> int:
+    """Merge docs into <route>/<bucket>.json; bucket is YYYY-MM (7) or YYYY-MM-DD (10)."""
+    buckets: dict[str, list] = {}
+    for d in docs:
+        buckets.setdefault(doc_day(d)[:bucket_len], []).append(d)
+    changed = 0
+    for b, new in buckets.items():
+        path = OUT / route / f"{b}.json"
+        old = json.loads(path.read_text()) if path.exists() else []
+        key = (lambda d: d.get("id") or d.get("timestamp") or json.dumps(d, sort_keys=True))
+        by = {key(d): d for d in old}
+        by.update({key(d): d for d in new})
+        out = sorted(by.values(), key=lambda d: (doc_day(d), str(key(d))))
+        changed += save(path, out, dry)
+    return changed
+
+
+def run(since: date, dry: bool) -> None:
+    tok = access_token()
+    today = datetime.now().date() + timedelta(days=1)
+    total = 0
+    failed = []
+    for name in ("personal_info", "ring_configuration"):
+        try:
+            total += save(OUT / f"{name}.json", get(name, tok), dry)
+        except urllib.error.HTTPError as e:
+            failed.append(name)
+            log(name, f"skipped: HTTP {e.code}")
+    for route in DATED:
+        try:
+            docs = []
+            for a, b in chunks(since, today):
+                docs += collect(route, tok, start_date=a.isoformat(), end_date=b.isoformat())
+            n = merge(route, docs, 7, dry)
+            total += n
+            log(route, f"{len(docs)} documents, {n} files changed")
+        except urllib.error.HTTPError as e:
+            failed.append(route)
+            log(route, f"skipped: HTTP {e.code} {e.read().decode()[:200]}")
+    for route in SAMPLED:
+        try:
+            docs = []
+            for a, b in chunks(since, today, SAMPLE_CHUNK):
+                docs += collect(
+                    route, tok,
+                    start_datetime=f"{a.isoformat()}T00:00:00Z",
+                    end_datetime=f"{(b + timedelta(days=1)).isoformat()}T00:00:00Z")
+            n = merge(route, docs, 10, dry)
+            total += n
+            log(route, f"{len(docs)} samples, {n} files changed")
+        except urllib.error.HTTPError as e:
+            failed.append(route)
+            log(route, f"skipped: HTTP {e.code} {e.read().decode()[:200]}")
+    log("done", f"{total} files {'would change' if dry else 'written'} under {OUT}")
+    if failed:
+        sys.exit(f"incomplete, failed: {', '.join(failed)}")
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    p.add_argument("--setup", action="store_true")
+    p.add_argument("--login", action="store_true")
+    p.add_argument("--full", action="store_true")
+    p.add_argument("--since", default=DEFAULT_SINCE, help="first day for --full")
+    p.add_argument("--dry-run", action="store_true")
+    a = p.parse_args()
+    if a.setup:
+        return setup()
+    if a.login:
+        return login()
+    since = (date.fromisoformat(a.since) if a.full
+             else datetime.now().date() - timedelta(days=LOOKBACK))
+    run(since, a.dry_run)
+
+
+if __name__ == "__main__":
+    main()
