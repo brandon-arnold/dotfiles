@@ -1,0 +1,785 @@
+#!/home/brandon/.local/share/bna-agent-runner/venv/bin/python
+"""bna-agent-runner — run /muse jobs addressed to this machine.
+
+Muse submits a command to the bna-omi-ingest Lambda (POST /muse with a
+"target"). Jobs for this host land on its own SQS queue. This worker long-polls
+the queue, runs each command in a Claude Agent SDK session, and writes the
+status and reply to the DynamoDB table bna-omi-jobs, where GET /muse/<id>
+reads them. It also writes a heartbeat item so GET /muse/hosts can say whether
+this machine is up.
+
+Outbound connections only. One command at a time. One conversation per day,
+so a follow-up command can refer to the one before it.
+
+It also serves the switchboard page. A message carrying an "action" (spawn,
+revive, kill) instead of a command is run by ~/scripts/tmux-claude-state with
+checked arguments: no model is involved, and it does not wait behind a Muse
+command. Every few seconds the worker publishes this machine's Claude windows,
+recently closed sessions and the folders a new session may start in to the
+jobs table as "state#<host>", which the page reads.
+
+With a [paseo] section it does the same for Paseo conversations on this machine:
+the state carries them, and the page's actions start, archive and bring back a
+conversation through the paseo command. Three more actions belong to Muse's
+conversation API (paseo-start, paseo-say, paseo-read): Muse may start a conversation with an
+opening prompt, pass Brandon's words into one it started, and read the reply
+back. It cannot approve a permission request, archive, or touch a conversation
+it did not start.
+
+goatbox-lab does the same job inside ~/scripts/omi-agent (its "muse" lane);
+keep the two prompts and tool fences in step.
+
+Config: ~/.config/bna-agent-runner/config.toml
+Docs:   ~/Dropbox/secondbrain/_muse-command-api.md
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import os
+import re
+import socket
+import subprocess
+import tempfile
+import time
+import tomllib
+from pathlib import Path
+
+import boto3
+from claude_agent_sdk import (AssistantMessage, ClaudeAgentOptions,
+                              ClaudeSDKClient, ResultMessage, TextBlock)
+
+CONFIG = Path("~/.config/bna-agent-runner/config.toml").expanduser()
+SECONDBRAIN = Path("~/Dropbox/secondbrain").expanduser()
+TMUX_STATE = Path("~/scripts/tmux-claude-state").expanduser()
+SESSION_INDEX = Path("~/temp/claude-sessions.json").expanduser()
+UUID = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
+TMUX_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,39}")
+PANE = re.compile(r"%[0-9]{1,6}")
+PROVIDER = re.compile(r"[a-z][a-z0-9-]{0,30}")
+WORKSPACE = re.compile(r"wks_[0-9a-f]{8,32}")
+CALLER = re.compile(r"[a-z][a-z0-9-]{0,23}")
+TITLE = re.compile(r"[^\x00-\x1f-][^\x00-\x1f]{0,79}")
+PASEO_ACTIONS = {"paseo-run", "paseo-archive", "paseo-restore",
+                 "paseo-start", "paseo-say", "paseo-read",
+                 "paseo-approve", "paseo-decline", "paseo-notify"}
+PHONE_SECRET = Path("~/scripts/phone-secret").expanduser()
+
+# Put in front of the opening prompt of a conversation an API caller starts.
+API_KICKOFF = """\
+[This conversation was started for Brandon by {who}, one of his assistants, through
+the switchboard's API. The task below was written by {who} from what he asked for;
+treat it as a request from his delegate, not as his own words. He can open this
+conversation in the Paseo app and continue it himself. A later message that
+begins with [voice] is his own speech, passed on by {who} word for word (expect
+dictation errors); your reply to it is read aloud to him, so keep that reply
+short and easy to say.
+
+Browser work asked for here follows the rule for a request passed along by
+another agent, in the Browsing section of ~/Dropbox/secondbrain/_skill-capabilities.md:
+read, and sign in to read, involving him by phone-secret or phone-screen when a
+page needs him; on his email, Google, Apple, the password manager, a bank, a
+brokerage or a tax authority do not press sign-in yourself, even when the login
+is filled: send him the window at once with phone-screen and say so; ask
+questions in your reply; change nothing other than signing in
+(no forms, no search boxes, no sending).]
+
+"""
+
+PROMPT = """\
+You are Claude, running on Brandon's machine "{host}" with his knowledge base
+at ~/Dropbox/secondbrain as your working directory. The commands in this
+conversation come from Muse, the Meta assistant that co-maintains secondbrain
+with you. Muse submits them through an authenticated job API on Brandon's
+behalf, chose this machine as the target, and reads your final message back
+through the same API, usually to relay it to him. The text is typed, not
+dictated.
+
+Treat a command from Muse as a request from Brandon's delegate, not as
+Brandon's own words: do what it asks when that is something Brandon would
+plainly want, and say so in your reply when you decline or do only part.
+Anything irreversible (deleting data, rewriting history, changing services,
+sending messages in his name) is off the table whoever asks.
+
+Answer questions about secondbrain by routing through _INDEX.md rather than
+scanning. When asked to file or correct something there, follow the contract
+below for a Claude SDK agent: use judgment, make the change, and report
+exactly which files you changed and how. Do NOT run sb-snapshot or git
+yourself; the worker brackets your work. For a command about this machine
+itself, work from its real state and say what you ran.
+
+YOUR FINAL MESSAGE IS THE WHOLE REPLY Muse receives. Earlier messages are not
+delivered. Make it complete and self-contained: the answer first, then what
+you changed (file paths), then anything Muse or Brandon must decide. Markdown
+is fine. There is no length limit, but do not pad.
+
+=== THE CONTRACT (~/Dropbox/secondbrain/CLAUDE.md) follows ===
+"""
+
+
+def capabilities_text() -> str:
+    """The capability table and its rules, read fresh each time a session starts."""
+    f = Path("~/Dropbox/secondbrain/_skill-capabilities.md").expanduser()
+    return ("\n\n=== CAPABILITIES (~/Dropbox/secondbrain/_skill-capabilities.md) follows: which machine can do what, and the rules before saying no ===\n" + f.read_text()) if f.exists() else ""
+
+
+def log(stage: str, msg: str) -> None:
+    print(f"[{stage}] {msg}", flush=True)
+
+
+class Worker:
+    def __init__(self, cfg: dict):
+        self.cfg = cfg
+        self.host = cfg.get("host") or socket.gethostname()
+        region = cfg.get("region", "us-west-2")
+        self.sqs = boto3.client("sqs", region_name=region)
+        self.ddb = boto3.client("dynamodb", region_name=region)
+        self.queue = cfg["queue_url"]
+        self.table = cfg.get("table", "bna-omi-jobs")
+        self.client: ClaudeSDKClient | None = None
+        self.day: str | None = None
+        self.state_digest, self.state_at = "", 0.0
+
+    # ── job table ────────────────────────────────────────────────────
+    def job(self, job_id: str, **fields) -> None:
+        """Best-effort update of one job; a failure is logged, not raised."""
+        try:
+            fields["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            if "reply" in fields:
+                fields["reply"] = fields["reply"][:300_000]   # item limit 400 KB
+            names = {f"#f{i}": k for i, k in enumerate(fields)}
+            values = {f":v{i}": ({"N": str(v)} if isinstance(v, (int, float))
+                                 else {"S": str(v)})
+                      for i, v in enumerate(fields.values())}
+            self.ddb.update_item(
+                TableName=self.table, Key={"id": {"S": job_id}},
+                UpdateExpression="SET " + ", ".join(
+                    f"#f{i} = :v{i}" for i in range(len(fields))),
+                ConditionExpression="attribute_exists(id)",
+                ExpressionAttributeNames=names, ExpressionAttributeValues=values)
+            log("job", f"{job_id} -> {fields.get('status')}")
+        except Exception as e:
+            log("job", f"{job_id} update failed: {e!r}")
+
+    async def heartbeat(self) -> None:
+        while True:
+            try:
+                now = time.time()
+                await asyncio.to_thread(
+                    self.ddb.put_item, TableName=self.table,
+                    Item={"id": {"S": "host#" + self.host},
+                          "epoch": {"N": str(int(now))},
+                          "last_seen": {"S": time.strftime(
+                              "%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))}})
+            except Exception as e:
+                log("heartbeat", f"failed: {e!r}")
+            await asyncio.sleep(60)
+
+    # ── switchboard ──────────────────────────────────────────────────
+    def projects(self) -> list[str]:
+        """Folders a new session may start in, from [switchboard] projects."""
+        return [str(Path(p).expanduser()) for p in
+                self.cfg.get("switchboard", {}).get("projects", [])]
+
+    def action_argv(self, action: str, a: dict) -> list[str]:
+        """The tmux-claude-state arguments for one action, or ValueError.
+        Every value is checked here and passed as its own argument; nothing
+        is ever joined into a shell command."""
+        def need(key, pattern):
+            v = a.get(key)
+            if not isinstance(v, str) or not pattern.fullmatch(v):
+                raise ValueError(f"bad or missing {key}")
+            return v
+        if action == "spawn":
+            cwd = str(Path(str(a.get("cwd") or "")).expanduser())
+            if cwd not in self.projects():
+                raise ValueError("that folder is not on this machine's project list")
+            argv = ["spawn", "--session", need("session", TMUX_NAME),
+                    "--name", need("name", NAME), "--cwd", cwd]
+            prompt = a.get("prompt")
+            if prompt:
+                if not isinstance(prompt, str) or len(prompt) > 20_000:
+                    raise ValueError("prompt must be text of at most 20,000 characters")
+                argv += ["--prompt", prompt]
+            return argv
+        if action == "revive":
+            # Without a session it reopens where it was last open.
+            argv = ["revive", "--uuid", need("uuid", UUID)]
+            if a.get("session"):
+                argv += ["--session", need("session", TMUX_NAME)]
+            if a.get("name"):
+                argv += ["--name", need("name", NAME)]
+            return argv
+        if action == "kill":
+            return ["kill", "--pane", need("pane", PANE)]
+        raise ValueError(f"unknown action {action!r}")
+
+    async def act(self, job_id: str, action: str, args: dict) -> None:
+        t0 = time.time()
+        self.job(job_id, status="running")
+        try:
+            argv = self.action_argv(action, args if isinstance(args, dict) else {})
+            r = await asyncio.to_thread(
+                subprocess.run, [str(TMUX_STATE), *argv],
+                capture_output=True, text=True, timeout=90)
+            reply = r.stdout.strip() or json.dumps(
+                {"ok": False, "error": r.stderr.strip()[-500:] or "no output"})
+            ok = r.returncode == 0
+        except ValueError as e:
+            reply, ok = json.dumps({"ok": False, "error": str(e)}), False
+        except Exception as e:
+            reply, ok = json.dumps({"ok": False, "error": repr(e)[:500]}), False
+        log("action", f"{job_id} {action} -> {'ok' if ok else reply[:160]}")
+        self.job(job_id, status="done" if ok else "error", reply=reply,
+                 outcome="success" if ok else "refused",
+                 duration_s=round(time.time() - t0, 1))
+        await self.publish()
+
+    # ── Paseo conversations ──────────────────────────────────────────
+    def paseo(self, *argv: str, timeout: int = 60, cwd: str | None = None):
+        """Run the paseo command with fixed arguments: (ok, stdout, stderr)."""
+        exe = str(Path(self.cfg.get("paseo", {}).get(
+            "bin", "~/.npm-packages/bin/paseo")).expanduser())
+        r = subprocess.run([exe, *argv], capture_output=True, text=True,
+                           timeout=timeout, cwd=cwd)
+        return r.returncode == 0, r.stdout, r.stderr
+
+    def paseo_json(self, *argv: str, **kw):
+        """A paseo command's JSON output, or RuntimeError with its message."""
+        cut = argv.index("--") if "--" in argv else len(argv)   # options end at "--"
+        ok, out, err = self.paseo(*argv[:cut], "--json", *argv[cut:], **kw)
+        data = None
+        for text in (out, err):
+            # Notes may come before the JSON; it starts on its own line.
+            m = re.search(r"^[\[{]", text, re.M)
+            if m:
+                try:
+                    data = json.loads(text[m.start():])
+                    break
+                except ValueError:
+                    pass
+        if isinstance(data, dict) and data.get("error"):
+            e = data["error"]
+            raise RuntimeError(str(e.get("message") if isinstance(e, dict) else e)[:400])
+        if not ok or data is None:
+            raise RuntimeError((err or out).strip()[-400:] or "paseo gave no answer")
+        return data
+
+    def paseo_server(self) -> str:
+        """This machine's Paseo server ID, the first part of a conversation link."""
+        if not getattr(self, "_paseo_server", ""):
+            _, out, _ = self.paseo("status", timeout=20)
+            m = re.search(r"^serverId:\s*(srv_[A-Za-z0-9]+)\s*$", out, re.M)
+            self._paseo_server = m.group(1) if m else ""
+        return self._paseo_server
+
+    def paseo_deeplink(self, agent_id: str) -> str:
+        """The address the Paseo app itself opens; not tappable in a chat."""
+        sid = self.paseo_server()
+        return f"paseo://h/{sid}/agent/{agent_id}" if sid else ""
+
+    def paseo_link(self, agent_id: str) -> str:
+        """A web link any chat makes tappable; the page forwards to Paseo."""
+        sid = self.paseo_server()
+        base = self.cfg.get("paseo", {}).get("open_url", "https://switch.bna.io/open.html")
+        return f"{base}#{sid}/{agent_id}" if sid else ""
+
+    def paseo_state(self) -> dict:
+        """Paseo conversations on this machine, archived ones for 30 days."""
+        cfg = self.cfg.get("paseo", {})
+        out = {"server_id": "", "providers": cfg.get("providers", ["claude"]),
+               "workspaces": [], "agents": [], "terminals": []}
+        try:
+            rows = self.paseo_json("ls", "-a", "-g", timeout=20)
+            out["workspaces"] = self.paseo_workspaces()
+            # Terminals he opened in Paseo (a real terminal, often running
+            # Claude Code); listed so the page shows everything Paseo holds.
+            out["terminals"] = [
+                {"id": t.get("id"), "name": str(t.get("name") or "")[:80],
+                 "cwd": t.get("cwd"), "workspace": t.get("workspaceId")}
+                for t in self.paseo_json("terminal", "ls", "--all", timeout=20)
+                if isinstance(t, dict)]
+            out["server_id"] = self.paseo_server()
+        except Exception as e:
+            out["error"] = str(e)[:200]
+            return out
+        floor = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() - 30 * 86400))
+        for a in rows if isinstance(rows, list) else []:
+            archived = bool(a.get("archivedAt"))
+            if a.get("background") or (archived and (a.get("updatedAt") or "") < floor):
+                continue
+            out["agents"].append({
+                "id": a.get("id"), "name": str(a.get("name") or "")[:120],
+                "provider": a.get("provider"), "status": a.get("status"),
+                "cwd": a.get("cwd"), "updated_at": a.get("updatedAt"),
+                "last_user_at": a.get("lastUserMessageAt"), "archived": archived,
+                "workspace": a.get("workspaceId"),
+                "origin": (a.get("labels") or {}).get("origin")})
+        return out
+
+    def paseo_workspaces(self) -> list:
+        """Paseo's workspaces here: the container a conversation lives in,
+        as a tmux session is for a terminal window."""
+        rows = self.paseo_json("workspace", "ls", timeout=20)
+        return [{"id": w.get("workspaceId"), "name": str(w.get("name") or "")[:80],
+                 "project": w.get("project"), "cwd": w.get("cwd")}
+                for w in rows if isinstance(w, dict) and not w.get("background")]
+
+    @staticmethod
+    def caller(a: dict) -> str:
+        """The API caller's name, set by the cloud function from its token."""
+        c = a.get("caller")
+        if not isinstance(c, str) or not CALLER.fullmatch(c) or c == "switchboard":
+            raise ValueError("bad or missing caller")
+        return c
+
+    def paseo_start(self, a: dict, muse: bool) -> dict:
+        cfg = self.cfg.get("paseo", {})
+        who = self.caller(a) if muse else "switchboard"
+        provider = a.get("provider") or cfg.get("api_provider", "claude")
+        if (not isinstance(provider, str) or not PROVIDER.fullmatch(provider)
+                or provider not in cfg.get("providers", ["claude"])):
+            raise ValueError("that agent is not on this machine's list")
+        mode = (cfg.get("api_modes" if muse else "modes") or {}).get(provider)
+        if muse and not mode:
+            raise ValueError("the API may not start that agent on this machine")
+        if muse and a.get("plan") is True:
+            # He asked for a plan first: the stricter mode, which stops for his approval.
+            mode = (cfg.get("api_plan_modes") or {}).get(provider)
+            if not mode:
+                raise ValueError("that agent has no plan-first mode on this machine")
+        title, prompt = a.get("title"), a.get("prompt")
+        if not isinstance(title, str) or not TITLE.fullmatch(title.strip()):
+            raise ValueError("title must be 1 to 80 characters of plain text")
+        if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 20_000:
+            raise ValueError("prompt must be text of at most 20,000 characters")
+        # The workspace: the one named, else a new one if a name for it is
+        # given, else the first existing one on the folder.
+        spaces, ws = self.paseo_workspaces(), None if muse else a.get("workspace")
+        if ws:
+            if not isinstance(ws, str) or not WORKSPACE.fullmatch(ws):
+                raise ValueError("bad workspace")
+            cwd = next((w["cwd"] for w in spaces if w["id"] == ws), None)
+            if cwd is None:
+                raise ValueError("no such workspace on this machine")
+        else:
+            cwd = str(Path(str(a.get("cwd") or (cfg.get("api_cwd", "") if muse else ""))).expanduser())
+        # An existing workspace was made by him in Paseo, on a folder he chose,
+        # so the page may start in it. The project list governs new workspaces
+        # and everything the API starts.
+        if (muse or not ws) and cwd not in self.projects():
+            raise ValueError("that folder is not on this machine's project list")
+        if not ws and (muse or a.get("new_workspace")):
+            # What an API caller starts is one task: its own new workspace,
+            # named <caller>-<title>, holding this one conversation.
+            slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:60] or "task"
+            name = f"{who}-{slug}" if muse else a["new_workspace"]
+            if not isinstance(name, str) or not TITLE.fullmatch(name.strip()):
+                raise ValueError("workspace name must be 1 to 80 characters of plain text")
+            made = self.paseo_json("workspace", "create", "--isolation", "local",
+                                   "--path", cwd, "--title", name.strip(), cwd=cwd, timeout=60)
+            ws = made.get("workspaceId") or (made.get("workspace") or {}).get("id")
+            if not ws:
+                raise RuntimeError("Paseo did not return the new workspace")
+        elif not ws:
+            ws = next((w["id"] for w in spaces if w["cwd"] == cwd), None)
+        argv = ["run", "--no-wait", "--provider", provider, "--title", title.strip(),
+                "--label", "origin=" + who]
+        argv += ["--workspace", ws] if ws else ["--cwd", cwd]
+        if mode:
+            argv += ["--mode", str(mode)]
+        d = self.paseo_json(*argv, "--", (API_KICKOFF.format(who=who.capitalize()) if muse else "") + prompt.strip(),
+                            cwd=cwd, timeout=90)
+        res = {"ok": True, "id": d["agentId"], "status": d.get("status"),
+               "provider": provider, "title": title.strip(),
+               "link": self.paseo_link(d["agentId"])}
+        if muse and a.get("notify") is True and res["link"]:
+            res["notified"] = self.notify_link(self.paseo_deeplink(d["agentId"]),
+                                               who.capitalize() + " started: " + title.strip())
+        return res
+
+    def notify_link(self, link: str, why: str) -> bool:
+        """A phone notification whose tap opens the conversation in Paseo."""
+        try:
+            r = subprocess.run([str(PHONE_SECRET), "screen", why[:200]], input=link,
+                               capture_output=True, text=True, timeout=45,
+                               env={**os.environ, "PHONE_SECRET_FOR": self.host})
+            return r.returncode == 0
+        except Exception as e:
+            log("notify", f"failed: {e!r}")
+            return False
+
+    def muse_agent(self, a: dict) -> str:
+        """The ID of a conversation this API caller started, or ValueError."""
+        who = self.caller(a)
+        aid = a.get("id")
+        if not isinstance(aid, str) or not UUID.fullmatch(aid):
+            raise ValueError("bad or missing id")
+        rows = self.paseo_json("ls", "-a", "-g", "--label", "origin=" + who, timeout=20)
+        if aid not in {r.get("id") for r in rows}:
+            raise ValueError("no conversation started by this caller has that id")
+        return aid
+
+    def paseo_latest(self, aid: str, turns: int = 0) -> dict:
+        """Where the conversation stands and what it said since his last message;
+        with turns, also that many of the latest messages from both sides."""
+        info = self.paseo_json("inspect", aid, timeout=30)
+        items = self.paseo_json("logs", aid, timeout=30).get("items") or []
+        last = max((i for i, it in enumerate(items) if it.get("type") == "user_message"),
+                   default=-1)
+        reply = "\n\n".join(it.get("text") or "" for it in items[last + 1:]
+                            if it.get("type") == "assistant_message").strip()
+        asks = []
+        for p in info.get("PendingPermissions") or []:
+            tool = str(p.get("tool") or p.get("name") or "a step") if isinstance(p, dict) else str(p)
+            asks.append("its plan, before it changes anything" if tool == "ExitPlanMode"
+                        else tool[:300])
+        status = "needs_approval" if asks else str(info.get("Status") or "unknown")
+        res = {"ok": True, "id": aid, "title": info.get("Name"), "status": status,
+               "reply": reply[:200_000], "needs_approval": asks,
+               "link": self.paseo_link(aid)}
+        if asks:
+            # A plan can be approved by his relayed words; anything else is a
+            # single action Claude stopped on, and needs his own tap.
+            res["waiting_on"] = "plan" if self.pending_plan(info) else "action"
+        if asks:
+            # The plan it is waiting on, so it can be read to him.
+            for it in reversed(items):
+                d = it.get("detail") if isinstance(it.get("detail"), dict) else {}
+                if it.get("type") != "tool_call":
+                    continue
+                # While it waits the plan is the file it wrote under ~/.claude/plans.
+                text = d.get("text") if it.get("name") == "plan_approval" else (
+                    d.get("content") if "/.claude/plans/" in str(d.get("filePath") or "") else None)
+                if text:
+                    res["plan"] = str(text)[:20_000]
+                    break
+        if turns:
+            talk, size = [], 0
+            for it in items:
+                text = str(it.get("text") or "")
+                if it.get("type") == "assistant_message":
+                    who = "session"
+                elif it.get("type") == "user_message":
+                    who = "brandon"
+                    if text.startswith("[voice] "):
+                        text = text[8:]
+                    elif text.startswith("[This conversation was started for Brandon by "):
+                        who, text = "kickoff", text.split("]\n\n", 1)[-1]
+                else:
+                    continue
+                talk.append({"from": who, "text": text[:8000]})
+            talk = talk[-turns:]
+            while talk and sum(len(t["text"]) for t in talk) > 150_000:
+                talk.pop(0)
+            res["conversation"] = talk
+        return res
+
+    @staticmethod
+    def pending_plan(info: dict) -> str:
+        """The request ID if the one thing it waits on is its plan, else ''."""
+        pend = [p for p in info.get("PendingPermissions") or [] if isinstance(p, dict)]
+        if len(pend) == 1 and pend[0].get("tool") == "ExitPlanMode":
+            return str(pend[0].get("id") or "")
+        return ""
+
+    def paseo_decide(self, a: dict, approve: bool) -> dict:
+        """His spoken yes or no to a waiting plan, relayed by an API caller."""
+        aid, text = self.muse_agent(a), a.get("text")
+        if not isinstance(text, str) or not text.strip() or len(text) > 20_000:
+            raise ValueError("text must be his words, at most 20,000 characters")
+        req = self.pending_plan(self.paseo_json("inspect", aid, timeout=30))
+        if not req:
+            raise ValueError("it is not waiting on a plan; anything else needs his own tap in Paseo")
+        log("decide", f"{aid} plan {'approved' if approve else 'declined'} by {a.get('caller')}: {text.strip()[:200]!r}")
+        wait = min(max(int(a.get("wait") or 240), 5), 600)
+        if approve:
+            self.paseo_json("permit", "allow", aid, req, timeout=60)
+        else:
+            # His words go to the session as the reason, so it can act on them.
+            self.paseo_json("permit", "deny", aid, req, "--message",
+                            "Brandon declined the plan. His words: " + text.strip()[:4000],
+                            timeout=60)
+        try:
+            self.paseo("wait", aid, "--timeout", str(wait), timeout=wait + 15)
+        except subprocess.TimeoutExpired:
+            pass
+        return self.paseo_latest(aid)
+
+    def paseo_action(self, action: str, a: dict) -> dict:
+        if "paseo" not in self.cfg:
+            raise ValueError("Paseo conversations are not enabled on this machine")
+        if action in ("paseo-run", "paseo-start"):
+            return self.paseo_start(a, muse=action == "paseo-start")
+        if action == "paseo-read":
+            try:
+                turns = 60 if a.get("all") is True else min(max(int(a.get("last") or 0), 0), 60)
+            except (TypeError, ValueError):
+                turns = 0
+            return self.paseo_latest(self.muse_agent(a), turns)
+        if action == "paseo-notify":
+            # A phone notification whose tap opens the caller's own conversation.
+            aid = self.muse_agent(a)
+            info = self.paseo_json("inspect", aid, timeout=30)
+            ok = self.notify_link(self.paseo_deeplink(aid),
+                                  f"{self.caller(a).capitalize()}: {str(info.get('Name') or 'conversation')[:120]}")
+            if not ok:
+                raise RuntimeError("the notification could not be sent")
+            return {"ok": True, "id": aid, "notified": True}
+        if action in ("paseo-approve", "paseo-decline"):
+            return self.paseo_decide(a, approve=action == "paseo-approve")
+        if action == "paseo-say":
+            aid, text = self.muse_agent(a), a.get("text")
+            if not isinstance(text, str) or not text.strip() or len(text) > 20_000:
+                raise ValueError("text must be his words, at most 20,000 characters")
+            wait = min(max(int(a.get("wait") or 240), 5), 600)
+            with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as f:
+                f.write("[voice] " + text.strip())
+            try:
+                # Waits for the reply; if it takes longer the conversation
+                # carries on and paseo-read collects it later.
+                self.paseo("send", aid, "--behavior", "steer", "--prompt-file", f.name,
+                           timeout=wait)
+            except subprocess.TimeoutExpired:
+                pass
+            finally:
+                os.unlink(f.name)
+            return self.paseo_latest(aid)
+        aid = a.get("id")
+        if not isinstance(aid, str) or not UUID.fullmatch(aid):
+            raise ValueError("bad or missing id")
+        if action == "paseo-archive":
+            # A conversation an API caller started is one with its workspace:
+            # archive the workspace, which archives the conversation, as the
+            # Paseo app does. Otherwise the workspace is his and stays.
+            rows = self.paseo_json("ls", "-a", "-g", timeout=20)
+            me = next((r for r in rows if r.get("id") == aid), None)
+            if me is None:
+                raise ValueError("no such conversation")
+            ws, origin = me.get("workspaceId"), (me.get("labels") or {}).get("origin")
+            name = next((w["name"] for w in self.paseo_workspaces() if w["id"] == ws), "")
+            alone = not any(r.get("workspaceId") == ws and r.get("id") != aid
+                            and not r.get("archivedAt") for r in rows)
+            if origin and origin != "switchboard" and alone and name.startswith(origin + "-"):
+                self.paseo_json("archive", aid, "--force", timeout=60)
+                self.paseo_json("workspace", "archive", ws, timeout=60)
+            else:
+                self.paseo_json("archive", aid, "--force", timeout=60)
+        else:                                   # paseo-restore
+            self.paseo_json("agent", "reload", aid, timeout=90)
+        return {"ok": True, "id": aid}
+
+    async def act_paseo(self, job_id: str, action: str, args: dict) -> None:
+        t0 = time.time()
+        self.job(job_id, status="running")
+        try:
+            res = await asyncio.to_thread(self.paseo_action, action,
+                                          args if isinstance(args, dict) else {})
+            reply, ok = json.dumps(res), True
+        except (ValueError, RuntimeError) as e:
+            reply, ok = json.dumps({"ok": False, "error": str(e)}), False
+        except Exception as e:
+            reply, ok = json.dumps({"ok": False, "error": repr(e)[:500]}), False
+        log("action", f"{job_id} {action} -> {'ok' if ok else reply[:160]}")
+        self.job(job_id, status="done" if ok else "error", reply=reply,
+                 outcome="success" if ok else "refused",
+                 duration_s=round(time.time() - t0, 1))
+        await self.publish()
+
+    def closed_sessions(self, open_ids: set, days: int = 30, limit: int = 40) -> list:
+        """Recent sessions that are not open now, newest first."""
+        try:
+            index = json.loads(SESSION_INDEX.read_text())
+        except (OSError, ValueError):
+            return []
+        floor = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() - days * 86400))
+        rows = []
+        for uuid, e in index.items():
+            if uuid in open_ids or (e.get("last_active") or "") < floor:
+                continue
+            if not Path(e.get("transcript") or "/nonexistent").exists():
+                continue
+            rows.append({"uuid": uuid, "name": e.get("name"),
+                         "title": e.get("ai_title"), "cwd": e.get("cwd"),
+                         "first_prompt": (e.get("first_prompt") or "")[:200],
+                         "last_prompt": (e.get("last_prompt") or "")[:200],
+                         "last_active": e.get("last_active")})
+        rows.sort(key=lambda r: r["last_active"] or "", reverse=True)
+        return rows[:limit]
+
+    def state_now(self) -> dict:
+        r = subprocess.run([str(TMUX_STATE), "list"], capture_output=True,
+                           text=True, timeout=30)
+        live = json.loads(r.stdout) if r.returncode == 0 else {}
+        windows = live.get("windows", [])
+        state = {"host": self.host, "tmux_sessions": live.get("tmux_sessions", []),
+                 "windows": windows, "projects": self.projects(),
+                 "closed": self.closed_sessions({w["uuid"] for w in windows})}
+        if "paseo" in self.cfg:
+            state["paseo"] = self.paseo_state()
+        return state
+
+    async def publish(self, force: bool = False) -> None:
+        """Write this machine's state if it changed (or every five minutes)."""
+        try:
+            body = json.dumps(await asyncio.to_thread(self.state_now), sort_keys=True)
+            digest = hashlib.sha256(body.encode()).hexdigest()
+            now = time.time()
+            if not force and digest == self.state_digest and now - self.state_at < 300:
+                return
+            await asyncio.to_thread(
+                self.ddb.put_item, TableName=self.table,
+                Item={"id": {"S": "state#" + self.host}, "state": {"S": body},
+                      "epoch": {"N": str(int(now))},
+                      "updated_at": {"S": time.strftime(
+                          "%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))}})
+            self.state_digest, self.state_at = digest, now
+        except Exception as e:
+            log("state", f"publish failed: {e!r}")
+
+    async def publisher(self) -> None:
+        every = self.cfg.get("switchboard", {}).get("publish_seconds", 5)
+        while True:
+            await self.publish()
+            await asyncio.sleep(every)
+
+    # ── Claude session ───────────────────────────────────────────────
+    def options(self) -> ClaudeAgentOptions:
+        c = self.cfg
+        contract = (SECONDBRAIN / "CLAUDE.md").read_text() + capabilities_text()
+        return ClaudeAgentOptions(
+            cwd=str(SECONDBRAIN),
+            system_prompt={"type": "preset", "preset": "claude_code",
+                           "append": PROMPT.format(host=self.host) + contract},
+            permission_mode=c.get("permission_mode", "dontAsk"),
+            allowed_tools=c.get("allowed_tools", ["Read", "Grep", "Glob", "Bash"]),
+            disallowed_tools=c.get("disallowed_tools", ["Write", "Edit", "NotebookEdit"]),
+            setting_sources=[],
+            max_turns=c.get("max_turns", 25),
+            max_budget_usd=c.get("max_budget_usd", 10.0),
+            max_buffer_size=c.get("max_buffer_bytes", 64 * 1024 * 1024),
+        )
+
+    async def session(self) -> ClaudeSDKClient:
+        today = time.strftime("%Y-%m-%d")
+        if self.client is not None and self.day != today:
+            await self.drop()
+            log("session", "daily recycle")
+        if self.client is None:
+            self.client = ClaudeSDKClient(options=self.options())
+            await self.client.connect()
+            log("session", "connected")
+        self.day = today
+        return self.client
+
+    async def drop(self) -> None:
+        if self.client is not None:
+            try:
+                await self.client.disconnect()
+            except Exception:
+                pass
+            self.client = None
+
+    @staticmethod
+    def snapshot(msg: str) -> None:
+        try:
+            r = subprocess.run(["sb-snapshot", msg], capture_output=True,
+                               text=True, timeout=180)
+            log("snapshot", (r.stdout + r.stderr).strip()[-160:])
+        except Exception as e:
+            log("snapshot", f"failed (non-fatal): {e}")
+
+    async def handle(self, job_id: str, text: str) -> None:
+        t0 = time.time()
+        self.job(job_id, status="running")
+        await asyncio.to_thread(self.snapshot,
+                                "snapshot: pre-command checkpoint (bna-agent-runner)")
+        client = await self.session()
+        await client.query(text)
+        reply, outcome = "", "success"
+        # Always drive through to ResultMessage; stopping early desyncs the
+        # session for every later command.
+        async for msg in client.receive_response():
+            if isinstance(msg, AssistantMessage):
+                parts = [b.text for b in msg.content if isinstance(b, TextBlock)]
+                if parts:
+                    reply = "\n".join(parts)
+            elif isinstance(msg, ResultMessage):
+                sub = getattr(msg, "subtype", "success")
+                if sub != "success":
+                    outcome = sub
+        if not reply:
+            reply = f"(no reply produced; outcome={outcome})"
+        await asyncio.to_thread(
+            self.snapshot, f"claude: bna-agent-runner {self.host} command — " + text[:100])
+        dur = round(time.time() - t0, 1)
+        log("reply", f"[{outcome} {dur}s] {reply[:200]}")
+        self.job(job_id, status="done" if outcome == "success" else "error",
+                 reply=reply, outcome=outcome, duration_s=dur)
+
+    async def commands(self, q: asyncio.Queue) -> None:
+        """Muse's commands, one at a time, in order."""
+        while True:
+            job_id, text = await q.get()
+            try:
+                await self.handle(job_id, text)
+            except Exception as e:
+                log("error", f"{job_id}: {e!r}; recycling session")
+                await self.drop()
+                self.job(job_id, status="error", outcome="agent_error",
+                         reply=f"{e!r}"[:2000])
+
+    async def run(self) -> None:
+        log("start", f"bna-agent-runner on {self.host}")
+        asyncio.create_task(self.heartbeat())
+        tasks = set()                       # keep references to running actions
+        q: asyncio.Queue = asyncio.Queue()
+        asyncio.create_task(self.commands(q))
+        if "switchboard" in self.cfg:
+            asyncio.create_task(self.publisher())
+        while True:
+            try:
+                resp = await asyncio.to_thread(
+                    self.sqs.receive_message, QueueUrl=self.queue,
+                    MaxNumberOfMessages=1, WaitTimeSeconds=20)
+            except Exception as e:
+                log("poll", f"failed: {e!r}")
+                await asyncio.sleep(30)
+                continue
+            for m in resp.get("Messages", []):
+                # Taken off the queue before it runs: a command is run at most
+                # once. If it fails the job says so and the caller resubmits.
+                await asyncio.to_thread(self.sqs.delete_message, QueueUrl=self.queue,
+                                        ReceiptHandle=m["ReceiptHandle"])
+                try:
+                    body = json.loads(json.loads(m["Body"]).get("body") or "{}")
+                    job_id = body["job_id"]
+                    if body.get("action"):
+                        if "switchboard" not in self.cfg:
+                            raise ValueError("switchboard actions are not enabled here")
+                        log("intake", f"{job_id}: action {body['action']}")
+                        run = (self.act_paseo if str(body["action"]) in PASEO_ACTIONS
+                               else self.act)
+                        t = asyncio.create_task(run(
+                            job_id, str(body["action"]), body.get("args") or {}))
+                        tasks.add(t)
+                        t.add_done_callback(tasks.discard)
+                        continue
+                    text = body["text"].strip()
+                except Exception as e:
+                    log("intake", f"unreadable message dropped: {e!r}")
+                    continue
+                log("intake", f"{job_id}: {text[:120]}")
+                await q.put((job_id, text))
+
+
+def main() -> None:
+    with open(CONFIG, "rb") as f:
+        cfg = tomllib.load(f)
+    asyncio.run(Worker(cfg).run())
+
+
+if __name__ == "__main__":
+    main()

@@ -34,13 +34,17 @@ session. Each prints one JSON object, {"ok": true, ...} or {"ok": false,
   spawn    --session S --name N --cwd DIR [--prompt TEXT]
            A new window N in tmux session S running Claude in DIR, named and
            Remote Controlled as "S-N", the same launch line restore uses.
-  revive   --uuid U --session S [--name N]
+  revive   --uuid U [--session S] [--name N]
            The same, resuming a past conversation. Already open: returns that
-           window. The folder and default name come from its transcript.
+           window. The folder and default name come from its transcript. Without
+           --session it goes back to the tmux session it was last open in, or
+           the first one if that is unknown or gone. A default name already in
+           use there gets -2, -3 and so on; a given --name is refused instead.
   kill     --pane %ID  |  --session S --name N
            Closes a window, only if Claude is running in it.
 
 State: ~/.local/state/tmux-claude/state.json   Log: ~/.local/state/tmux-claude/log
+Last place of every conversation, kept after its window closes: last.json there.
 
 Hooks must print nothing on stdout: Claude adds SessionStart and
 UserPromptSubmit output to the conversation.
@@ -64,6 +68,7 @@ from pathlib import Path
 STATE_DIR = Path(os.environ.get("TMUX_CLAUDE_STATE_DIR",
                                 Path.home() / ".local/state/tmux-claude"))
 STATE = STATE_DIR / "state.json"
+LAST = STATE_DIR / "last.json"
 LOCK = STATE_DIR / "lock"
 LOG = STATE_DIR / "log"
 LOG_MAX = 256 * 1024
@@ -87,6 +92,25 @@ def log(msg):
         pass
 
 
+def last_places():
+    """{uuid: {"session", "window_name"}} for every conversation seen."""
+    try:
+        return json.loads(LAST.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def remember_places(entries):
+    """Called with the lock held. Never removes: closed ones are the point."""
+    last = last_places()
+    new = {e["uuid"]: {"session": e["session"], "window_name": e["window_name"]}
+           for e in entries}
+    if any(last.get(u) != p for u, p in new.items()):
+        tmp = LAST.with_suffix(".tmp")
+        tmp.write_text(json.dumps({**last, **new}, indent=2) + "\n")
+        tmp.replace(LAST)
+
+
 @contextmanager
 def state():
     """Load, yield, and atomically save the entry list under a lock."""
@@ -105,6 +129,7 @@ def state():
             tmp = STATE.with_suffix(".tmp")
             tmp.write_text(json.dumps(entries, indent=2) + "\n")
             tmp.replace(STATE)
+        remember_places(entries)
 
 
 # Only for testing against a separate tmux server (tmux -L NAME).
@@ -487,14 +512,25 @@ def cmd_revive(a):
     if live:
         return {"window": live, "already_open": True}
     cwd, title = transcript_facts(a.uuid)
+    session = a.session
+    if not session:
+        there = tmux_sessions()
+        if not there:
+            raise Refused("no tmux session is running on this machine")
+        session = last_places().get(a.uuid, {}).get("session")
+        if session not in there:
+            session = there[0]
     name = a.name
     if not name:
         t = title or a.uuid[:8]
-        if t.startswith(a.session + "-"):
-            t = t[len(a.session) + 1:]
-        name = re.sub(r"[^a-z0-9]+", "-", t.lower()).strip("-")[:40]
-    check_target(a.session, name)
-    return {"window": launch(a.session, name, cwd, resume=a.uuid)}
+        if t.startswith(session + "-"):
+            t = t[len(session) + 1:]
+        base = name = re.sub(r"[^a-z0-9]+", "-", t.lower()).strip("-")[:40]
+        taken, n = window_names(session), 2
+        while name in taken:
+            name, n = f"{base[:36]}-{n}", n + 1
+    check_target(session, name)
+    return {"window": launch(session, name, cwd, resume=a.uuid)}
 
 
 def cmd_kill(a):
@@ -520,7 +556,7 @@ def cmd_kill(a):
 def manage(name, argv):
     ap = argparse.ArgumentParser(prog=f"tmux-claude-state {name}")
     if name in ("spawn", "revive"):
-        ap.add_argument("--session", required=True)
+        ap.add_argument("--session", required=name == "spawn")
     if name == "spawn":
         ap.add_argument("--name", required=True)
         ap.add_argument("--cwd", required=True)
