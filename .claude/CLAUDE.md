@@ -33,6 +33,35 @@ The one exception is zn-fpga, which still uses `fpga.org` as its own CLAUDE.md d
 
 Technical documentation stays in your project's own docs/memory.
 
+## Sudo — Approved by Duo Push
+
+Agents may run `sudo` on Brandon's machines. A `sudo` with no terminal attached (how
+agent commands run) sends a Duo push to his phone showing the machine, the command, the
+sudo options, and your reason; his approval alone runs it. Built 2026-12-07 on both
+machines; mechanism docs in `~/Dropbox/secondbrain/01_projects/agentic-sudo-browser-gaps/README.md`
+(build order step 3), source in `~/scripts/duo-sudo-approve` (yadm-tracked).
+
+**Always give a reason** with the `why` wrapper, 80 characters or fewer:
+
+```
+sudo why "<short reason>" -- <command> [args...]
+```
+
+A bare `sudo <command>` still pushes but shows no reason — always use `why`. State in
+the conversation what the command does and why; the push does not replace that.
+
+Rules:
+- A denied or unanswered push, or Duo unreachable, means `sudo` refuses and nothing
+  runs. Do not re-send a denied push — ask in the conversation instead. Never spam
+  pushes: repeated unanswered ones can trip Duo's "push harassment" lockout.
+- Approvable by push: installing/updating/removing packages (repos or AUR), full
+  system upgrades, reading root-only files, managing services, editing files under
+  `/etc`, network/DNS/firewall/ssh configuration.
+- **Never via push — only Brandon types these himself:** disks, partitions, LVM,
+  the RAID array; bootloader and kernel parameters; user accounts, passwords, ssh
+  keys; deleting outside his home directory.
+- Every request and answer is logged: `journalctl -t duo-sudo-approve`.
+
 ## Unattended Jobs (bna ops)
 
 Anything that runs unattended (a timer, service, container, Lambda, cron job) is a bna ops
